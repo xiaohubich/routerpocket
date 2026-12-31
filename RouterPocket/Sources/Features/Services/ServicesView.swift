@@ -82,7 +82,7 @@ struct ServicesView: View {
         }
     }
 
-    private func summaryRow: some View {
+    private var summaryRow: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("服务总数")

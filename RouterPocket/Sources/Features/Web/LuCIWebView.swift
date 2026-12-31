@@ -95,7 +95,7 @@ struct WebView: UIViewRepresentable {
             let cookies = HTTPCookie.cookies(withResponseHeaderFields: headers,
                                              for: baseURL.appendingPathComponent("cgi-bin/luci/"))
             for cookie in cookies {
-                webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie)
+                await webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie)
             }
             // 给 cookie store 一点写入时间，再加载页面
             try? await Task.sleep(nanoseconds: 200_000_000)
