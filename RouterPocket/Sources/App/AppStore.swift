@@ -1,0 +1,577 @@
+import Foundation
+import SwiftUI
+import LocalAuthentication
+
+@MainActor
+final class AppStore: ObservableObject {
+
+    // MARK: 持久化配置
+    @Published var profiles: [RouterProfile] = [] {
+        didSet { saveProfiles() }
+    }
+    @Published var activeProfileID: UUID? {
+        didSet { UserDefaults.standard.set(activeProfileID?.uuidString, forKey: Keys.active) }
+    }
+    @Published var useBiometricLock: Bool = false {
+        didSet {
+            UserDefaults.standard.set(useBiometricLock, forKey: Keys.biometric)
+            if !useBiometricLock { locked = false }
+        }
+    }
+    @Published var locked: Bool = false
+
+    // MARK: 连接状态
+    @Published var isConnecting = false
+    @Published var isLoggedIn = false
+    @Published var lastError: String?
+
+    // MARK: 业务数据
+    @Published var system = SystemSnapshot()
+    @Published var devices: [ClientDevice] = []
+    @Published var services: [RouterService] = []
+    @Published var trafficHistory: [Double] = []   // 下载速率历史
+    @Published var historyTX: [Double] = []        // 上传速率历史
+    @Published var lastUpdated: Date?
+    @Published var busyService: String?
+
+    private var client: UbusClient?
+    private var lastTrafficSample: (rx: Int64, tx: Int64, at: Date)?
+    private var lastCPUSample: (idle: Double, total: Double)?
+
+    private enum Keys {
+        static let profiles = "rp.profiles"
+        static let active = "rp.activeProfile"
+        static let biometric = "rp.biometric"
+    }
+
+    init() {
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: Keys.profiles),
+           let list = try? JSONDecoder().decode([RouterProfile].self, from: data) {
+            profiles = list
+        }
+        if let s = defaults.string(forKey: Keys.active), let uuid = UUID(uuidString: s) {
+            activeProfileID = uuid
+        }
+        useBiometricLock = defaults.bool(forKey: Keys.biometric)
+        locked = useBiometricLock && !profiles.isEmpty
+    }
+
+    // MARK: - 配置与凭据
+
+    var activeProfile: RouterProfile? {
+        profiles.first { $0.id == activeProfileID }
+    }
+
+    func password(for profile: RouterProfile) -> String {
+        KeychainStore.load(account: profile.id.uuidString) ?? ""
+    }
+
+    func savePassword(_ password: String, for profile: RouterProfile) {
+        if password.isEmpty {
+            KeychainStore.delete(account: profile.id.uuidString)
+        } else {
+            KeychainStore.save(password, account: profile.id.uuidString)
+        }
+    }
+
+    func upsert(_ profile: RouterProfile, password: String) {
+        if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
+            profiles[idx] = profile
+        } else {
+            profiles.append(profile)
+        }
+        savePassword(password, for: profile)
+        if activeProfileID == nil { activeProfileID = profile.id }
+    }
+
+    func deleteProfile(_ profile: RouterProfile) {
+        profiles.removeAll { $0.id == profile.id }
+        KeychainStore.delete(account: profile.id.uuidString)
+        if activeProfileID == profile.id { activeProfileID = profiles.first?.id }
+    }
+
+    func switchProfile(_ profile: RouterProfile) {
+        guard profile.id != activeProfileID || !isLoggedIn else { return }
+        activeProfileID = profile.id
+        resetConnectionState()
+        Task { await connectActive() }
+    }
+
+    private func saveProfiles() {
+        if let data = try? JSONEncoder().encode(profiles) {
+            UserDefaults.standard.set(data, forKey: Keys.profiles)
+        }
+    }
+
+    // MARK: - 连接管理
+
+    func autoConnect() async {
+        if isLoggedIn { return }
+        await connectActive()
+    }
+
+    func connectActive() async {
+        guard let profile = activeProfile else {
+            lastError = "请先添加一个路由器配置"
+            return
+        }
+        guard let base = profile.baseURL else {
+            lastError = "路由器地址格式不正确"
+            return
+        }
+        isConnecting = true
+        defer { isConnecting = false }
+        do {
+            let c = UbusClient(baseURL: base, allowSelfSigned: profile.allowSelfSigned)
+            try await c.login(username: profile.username, password: password(for: profile))
+            client = c
+            lastTrafficSample = nil
+            lastCPUSample = nil
+            trafficHistory = []
+            historyTX = []
+            isLoggedIn = true
+            lastError = nil
+            await refreshAll()
+        } catch {
+            client = nil
+            isLoggedIn = false
+            lastError = friendly(error)
+        }
+    }
+
+    func disconnect() {
+        let old = client
+        Task { await old?.logout() }
+        resetConnectionState()
+    }
+
+    private func resetConnectionState() {
+        client = nil
+        isLoggedIn = false
+        system = SystemSnapshot()
+        devices = []
+        services = []
+        trafficHistory = []
+        historyTX = []
+        lastTrafficSample = nil
+        lastCPUSample = nil
+        lastUpdated = nil
+        lastError = nil
+    }
+
+    func friendly(_ error: Error) -> String {
+        if let e = error as? UbusError { return e.message }
+        if let e = error as? URLError {
+            switch e.code {
+            case .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+                return "无法连接到路由器，确认 VPN 已连接、地址与端口正确"
+            case .timedOut:
+                return "连接超时，检查网络或 VPN 状态"
+            case .notConnectedToInternet, .networkConnectionLost:
+                return "网络不可用"
+            case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate:
+                return "TLS 证书校验失败：关闭“使用 HTTPS”，或在高级选项里允许自签名证书"
+            default:
+                break
+            }
+        }
+        return error.localizedDescription
+    }
+
+    // MARK: - 刷新
+
+    /// 概览页 3 秒循环用的轻量刷新
+    func refreshQuick() async {
+        await refreshSystem()
+        await refreshCPU()
+        await refreshTraffic()
+        lastUpdated = Date()
+    }
+
+    func refreshAll() async {
+        await refreshSystem()
+        await refreshCPU()
+        await refreshTraffic()
+        await refreshTemperature()
+        await refreshDevices()
+        await refreshServices()
+        lastUpdated = Date()
+    }
+
+    // MARK: 系统信息（system info / system board）
+
+    func refreshSystem() async {
+        guard let client else { return }
+        do {
+            let infoRaw = try await client.call("system", "info")
+            let boardRaw = try? await client.call("system", "board")
+            let info = (infoRaw as? [String: Any]) ?? [:]
+            let board = (boardRaw as? [String: Any]) ?? [:]
+
+            var snap = system
+            snap.uptime = info.double("uptime")
+            if let load = info["load"] as? [NSNumber] {
+                snap.load = load.map { $0.doubleValue }
+            }
+            let mem = info.dict("memory")
+            snap.memTotal = mem.int64("total")
+            snap.memFree = mem.int64("free")
+            snap.memBuffered = mem.int64("buffered")
+            snap.memCached = mem.int64("cached")
+            snap.memAvailable = mem["available"] != nil ? mem.int64("available") : nil
+            let swap = info.dict("swap")
+            snap.swapTotal = swap.int64("total")
+            snap.swapFree = swap.int64("free")
+
+            let model = board.string("model")
+            if !model.isEmpty { snap.model = model }
+            let release = board.dict("release")
+            let desc = release.string("description")
+            if !desc.isEmpty {
+                snap.release = desc
+            } else if !release.string("version").isEmpty {
+                snap.release = release.string("version")
+            }
+            let host = board.string("hostname")
+            if !host.isEmpty {
+                snap.hostname = host
+            } else if !info.string("hostname").isEmpty {
+                snap.hostname = info.string("hostname")
+            }
+            system = snap
+        } catch {
+            lastError = friendly(error)
+        }
+    }
+
+    // MARK: CPU 使用率（采样 /proc/stat，与 LuCI 状态页同一算法）
+
+    func refreshCPU() async {
+        guard let client else { return }
+        guard let text = await readSmallFile("/proc/stat", using: client),
+              let line = text.split(separator: "\n").first(where: { $0.hasPrefix("cpu ") }) else { return }
+        let nums = line.split(separator: " ").dropFirst().compactMap { Double($0) }
+        guard nums.count >= 4 else { return }
+        // user nice system idle iowait irq softirq steal [guest guest_nice]
+        let firstEight = Array(nums.prefix(8))
+        let total = firstEight.reduce(0, +)
+        let idle = nums[3] + (nums.count > 4 ? nums[4] : 0)
+
+        if let last = lastCPUSample {
+            let dTotal = total - last.total
+            let dIdle = idle - last.idle
+            if dTotal > 0 {
+                var snap = system
+                snap.cpuPercent = max(0, min(1, (dTotal - dIdle) / dTotal))
+                system = snap
+            }
+        }
+        lastCPUSample = (idle: idle, total: total)
+    }
+
+    // MARK: 实时流量（/proc/net/dev 采样，失败时回退 luci-rpc）
+
+    func refreshTraffic() async {
+        guard let client else { return }
+        guard let sample = await readTrafficCounters(client) else { return }
+        let now = Date()
+        if let last = lastTrafficSample {
+            let dt = now.timeIntervalSince(last.at)
+            if dt > 0.2 {
+                var snap = system
+                snap.rxBytes = sample.rx
+                snap.txBytes = sample.tx
+                snap.rxRate = Double(max(0, sample.rx - last.rx)) / dt
+                snap.txRate = Double(max(0, sample.tx - last.tx)) / dt
+                system = snap
+
+                trafficHistory.append(snap.rxRate)
+                historyTX.append(snap.txRate)
+                if trafficHistory.count > 40 { trafficHistory.removeFirst(trafficHistory.count - 40) }
+                if historyTX.count > 40 { historyTX.removeFirst(historyTX.count - 40) }
+            }
+        }
+        lastTrafficSample = (sample.rx, sample.tx, now)
+    }
+
+    private func readTrafficCounters(_ client: UbusClient) async -> (rx: Int64, tx: Int64)? {
+        if let text = await readSmallFile("/proc/net/dev", using: client) {
+            if let counters = Self.parseNetDev(text) { return counters }
+        }
+        // 回退：部分固件没有 rpcd-mod-file
+        if let raw = try? await client.call("luci-rpc", "getNetworkDevices"),
+           let map = raw as? [String: Any] {
+            var rx: Int64 = 0
+            var tx: Int64 = 0
+            for (name, value) in map {
+                guard Self.isPhysicalInterface(name), let info = value as? [String: Any] else { continue }
+                let stats = info.dict("stats")
+                rx += stats.int64("rx_bytes")
+                tx += stats.int64("tx_bytes")
+            }
+            if rx > 0 || tx > 0 { return (rx, tx) }
+        }
+        return nil
+    }
+
+    private nonisolated static func isPhysicalInterface(_ name: String) -> Bool {
+        let skip = ["lo", "br-", "docker", "veth", "tun", "tap", "wg", "sit", "gre", "ifb", "teql", "bond", "rmnet"]
+        if skip.contains(where: { name.hasPrefix($0) }) { return false }
+        return name.hasPrefix("eth") || name.hasPrefix("en") || name.hasPrefix("wan") || name.hasPrefix("pppoe") || name.hasPrefix("wlan")
+    }
+
+    /// 解析 /proc/net/dev：优先取 WAN 口，避免网桥和成员口重复累加
+    private nonisolated static func parseNetDev(_ text: String) -> (rx: Int64, tx: Int64)? {
+        var candidates: [(name: String, rx: Int64, tx: Int64)] = []
+        for line in text.split(separator: "\n") {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = line[line.startIndex..<colon].trimmingCharacters(in: .whitespaces)
+            let fields = line[line.index(after: colon)...].split(separator: " ").map(String.init)
+            guard fields.count >= 16, let rx = Int64(fields[0]), let tx = Int64(fields[8]) else { continue }
+            candidates.append((name, rx, tx))
+        }
+        let preferred = ["pppoe-wan", "wan", "eth0", "eth1", "en0"]
+        for p in preferred {
+            if let hit = candidates.first(where: { $0.name == p }) {
+                return (hit.rx, hit.tx)
+            }
+        }
+        let skip = ["lo", "br-", "docker", "veth", "tun", "tap", "wg", "sit", "gre", "ifb", "teql", "bond", "rmnet"]
+        var rxTotal: Int64 = 0
+        var txTotal: Int64 = 0
+        for c in candidates where !skip.contains(where: { c.name.hasPrefix($0) }) {
+            rxTotal += c.rx
+            txTotal += c.tx
+        }
+        return (rxTotal > 0 || txTotal > 0) ? (rxTotal, txTotal) : nil
+    }
+
+    // MARK: 温度（iStoreOS x86：thermal_zone / hwmon coretemp 逐个回退）
+
+    func refreshTemperature() async {
+        guard let client else { return }
+        let paths = [
+            "/sys/class/thermal/thermal_zone0/temp",
+            "/sys/class/thermal/thermal_zone1/temp",
+            "/sys/class/hwmon/hwmon0/temp1_input",
+            "/sys/class/hwmon/hwmon1/temp1_input",
+            "/sys/class/hwmon/hwmon2/temp1_input"
+        ]
+        for path in paths {
+            guard let text = await readSmallFile(path, using: client),
+                  let raw = Double(text.trimmingCharacters(in: .whitespacesAndNewlines)) else { continue }
+            let celsius = raw > 200 ? raw / 1000.0 : raw
+            guard celsius > 0, celsius < 150 else { continue }
+            var snap = system
+            snap.temperature = celsius
+            system = snap
+            return
+        }
+        // 兜底：iStoreOS 扩展接口（若存在）
+        if let raw = try? await client.call("luci-rpc", "getTempInfo"),
+           let map = raw as? [String: Any] {
+            for (_, value) in map {
+                if let v = value as? NSNumber, v.doubleValue > 0 {
+                    var snap = system
+                    snap.temperature = v.doubleValue
+                    system = snap
+                    return
+                }
+            }
+        }
+    }
+
+    // MARK: 在线设备（/tmp/dhcp.leases 为主，getHostHints 补全）
+
+    func refreshDevices() async {
+        guard let client else { return }
+        var result: [String: ClientDevice] = [:]
+
+        if let text = await readSmallFile("/tmp/dhcp.leases", using: client) {
+            for line in text.split(separator: "\n") {
+                let parts = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+                guard parts.count >= 4, let expiry = Double(parts[0]) else { continue }
+                let mac = parts[1].lowercased()
+                guard mac != "00:00:00:00:00:00" else { continue }
+                let host = parts[3] == "*" ? "" : parts[3]
+                result[mac] = ClientDevice(mac: mac,
+                                           ip: parts[2],
+                                           hostname: host,
+                                           expires: Date(timeIntervalSince1970: expiry))
+            }
+        }
+
+        // 新版 luci-rpc 的租约接口（22.03 可能没有，有则合并）
+        if let raw = try? await client.call("luci-rpc", "getDHCPLeases"),
+           let leases = raw as? [[String: Any]] {
+            for lease in leases {
+                let mac = lease.string("macaddr").lowercased()
+                let ip = lease.string("ipaddr")
+                guard !mac.isEmpty, !ip.isEmpty else { continue }
+                if result[mac] == nil {
+                    let host = lease.string("hostname")
+                    var device = ClientDevice(mac: mac, ip: ip, hostname: host == "*" ? "" : host, expires: nil)
+                    if let exp = lease["expires"] as? NSNumber, exp.doubleValue > 0 {
+                        device.expires = Date(timeIntervalSince1970: exp.doubleValue)
+                    }
+                    result[mac] = device
+                }
+            }
+        }
+
+        if let raw = try? await client.call("luci-rpc", "getHostHints"),
+           let hints = raw as? [String: Any] {
+            for (mac, value) in hints {
+                guard let info = value as? [String: Any] else { continue }
+                let key = mac.lowercased()
+                let name = info.string("name")
+                var ip = info.string("ip")
+                if ip.isEmpty, let arr = info["ipaddrs"] as? [String], let first = arr.first {
+                    ip = first
+                }
+                if var existing = result[key] {
+                    if existing.hostname.isEmpty, !name.isEmpty { existing.hostname = name }
+                    if existing.ip.isEmpty, !ip.isEmpty { existing.ip = ip }
+                    result[key] = existing
+                } else if !ip.isEmpty, key != "00:00:00:00:00:00" {
+                    result[key] = ClientDevice(mac: key, ip: ip, hostname: name, expires: nil)
+                }
+            }
+        }
+
+        devices = result.values.sorted { lhs, rhs in
+            let a = lhs.ip.split(separator: ".").compactMap { Int($0) }
+            let b = rhs.ip.split(separator: ".").compactMap { Int($0) }
+            if a.count == 4, b.count == 4, a != b {
+                return a.lexicographicallyPrecedes(b)
+            }
+            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+        }
+    }
+
+    // MARK: 服务（rc list / rc init）
+
+    func refreshServices() async {
+        guard let client else { return }
+        guard let raw = try? await client.call("rc", "list") else { return }
+        let map: [String: Any]
+        if let dict = raw as? [String: Any], let inner = dict["services"] as? [String: Any] {
+            map = inner
+        } else if let dict = raw as? [String: Any] {
+            map = dict
+        } else {
+            return
+        }
+        services = map.compactMap { name, value -> RouterService? in
+            guard let info = value as? [String: Any] else { return nil }
+            let running = (info["running"] as? Bool) ?? ((info["running"] as? NSNumber)?.boolValue ?? false)
+            let enabled = (info["enabled"] as? Bool) ?? ((info["enabled"] as? NSNumber)?.boolValue ?? false)
+            return RouterService(name: name, running: running, enabled: enabled)
+        }
+        .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    func performServiceAction(_ action: String, on service: RouterService) async {
+        guard let client else { return }
+        busyService = service.name
+        defer { busyService = nil }
+        do {
+            _ = try await client.call("rc", "init", ["name": service.name, "action": action])
+            await refreshServices()
+        } catch {
+            lastError = friendly(error)
+        }
+    }
+
+    // MARK: 快捷操作
+
+    func rebootRouter() async -> Bool {
+        guard let client else { return false }
+        do {
+            _ = try await client.call("system", "reboot")
+            return true
+        } catch {
+            do {
+                _ = try await client.call("file", "exec", ["command": "/sbin/reboot", "params": []])
+                return true
+            } catch {
+                lastError = friendly(error)
+                return false
+            }
+        }
+    }
+
+    func dropCaches() async {
+        guard let client else { return }
+        do {
+            _ = try await client.call("file", "exec",
+                                      ["command": "/bin/sh",
+                                       "params": ["-c", "sync; echo 3 > /proc/sys/vm/drop_caches"]])
+            await refreshSystem()
+        } catch {
+            lastError = friendly(error)
+        }
+    }
+
+    // MARK: 文件读写（rpcd-mod-file）
+
+    func listDirectory(_ path: String) async throws -> [RouterFile] {
+        guard let client else { throw UbusError(code: 6, message: "尚未登录") }
+        let raw = try await client.call("file", "list", ["path": path])
+        let entries: [[String: Any]]
+        if let arr = raw as? [[String: Any]] {
+            entries = arr
+        } else if let dict = raw as? [String: Any], let arr = dict["entries"] as? [[String: Any]] {
+            entries = arr
+        } else {
+            entries = []
+        }
+        return entries.compactMap { e in
+            let name = e.string("name")
+            guard !name.isEmpty, name != ".", name != ".." else { return nil }
+            let isDir = e.string("type") == "directory"
+            let full = path == "/" ? "/\(name)" : "\(path)/\(name)"
+            return RouterFile(name: name, path: full, isDirectory: isDir, size: e.int64("size"))
+        }
+        .sorted { lhs, rhs in
+            if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
+            return lhs.name.lowercased() < rhs.name.lowercased()
+        }
+    }
+
+    func readFile(_ path: String) async throws -> String {
+        guard let client else { throw UbusError(code: 6, message: "尚未登录") }
+        let raw = try await client.call("file", "read", ["path": path])
+        guard let dict = raw as? [String: Any] else {
+            throw UbusError(code: 5, message: "文件内容格式异常")
+        }
+        if let data = dict["data"] as? String { return data }
+        throw UbusError(code: 5, message: "无法读取该文件（可能是二进制文件或无权限）")
+    }
+
+    private func readSmallFile(_ path: String, using client: UbusClient) async -> String? {
+        guard let raw = try? await client.call("file", "read", ["path": path]),
+              let dict = raw as? [String: Any] else { return nil }
+        return dict["data"] as? String
+    }
+
+    // MARK: 生物识别
+
+    func unlockWithBiometrics() async {
+        guard useBiometricLock, locked else { return }
+        let ctx = LAContext()
+        var nsError: NSError?
+        guard ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &nsError) else {
+            locked = false
+            return
+        }
+        do {
+            let ok = try await ctx.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
+                                                  localizedReason: "解锁路由器控制台")
+            if ok { locked = false }
+        } catch {
+            // 用户取消或失败：保持锁定
+        }
+    }
+}

@@ -1,0 +1,9 @@
+.gh-credential
+.gh-cred.log
+.api_*.json
+.git-repo-name
+.workbuddy/
+dist/
+build/
+*.ipa
+Payload/

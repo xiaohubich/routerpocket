@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RouterPocket · UI 预览</title>
+<style>
+  :root {
+    --bg: #0c1119;
+    --card: #1b2330;
+    --stroke: rgba(255,255,255,.06);
+    --accent: #4cd9a6;
+    --blue: #5ca8ff;
+    --amber: #ffb84d;
+    --red: #ff6b6b;
+    --t1: #ffffff;
+    --t2: rgba(255,255,255,.62);
+    --t3: rgba(255,255,255,.38);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, "SF Pro Text", "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+    background: radial-gradient(1200px 600px at 15% -10%, #1a2a3a 0%, #0a0e15 55%, #070a0f 100%);
+    color: var(--t1);
+    min-height: 100vh;
+    padding: 36px 28px 56px;
+    -webkit-font-smoothing: antialiased;
+  }
+  .page-head { max-width: 1500px; margin: 0 auto 28px; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 14px 24px; }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand-mark {
+    width: 44px; height: 44px; border-radius: 13px;
+    background: rgba(76,217,166,.14);
+    display: grid; place-items: center; color: var(--accent);
+    font-size: 22px;
+  }
+  .brand h1 { font-size: 24px; letter-spacing: .2px; }
+  .brand p { font-size: 13px; color: var(--t2); margin-top: 3px; }
+  .device-chip {
+    margin-left: auto; display: flex; align-items: center; gap: 8px;
+    padding: 8px 14px; border-radius: 999px;
+    background: rgba(255,255,255,.04); border: 1px solid var(--stroke);
+    font-size: 12px; color: var(--t2);
+  }
+  .device-chip i { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); display: inline-block; }
+
+  .gallery { max-width: 1500px; margin: 0 auto; display: flex; flex-wrap: wrap; gap: 30px 26px; justify-content: center; }
+  .stage { display: flex; flex-direction: column; align-items: center; gap: 12px; }
+  .stage-label { font-size: 12px; color: var(--t3); letter-spacing: 1px; }
+
+  /* 手机外框 */
+  .phone {
+    width: 330px; border-radius: 46px; padding: 10px;
+    background: linear-gradient(160deg, #2a3242, #141a24);
+    box-shadow: 0 30px 60px -24px rgba(0,0,0,.9), 0 0 0 1px rgba(255,255,255,.05);
+  }
+  .screen {
+    border-radius: 37px; background: var(--bg); overflow: hidden;
+    height: 700px; display: flex; flex-direction: column; position: relative;
+    border: 1px solid rgba(255,255,255,.04);
+  }
+  .statusbar {
+    height: 44px; flex: 0 0 44px; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 24px 0 28px; font-size: 13px; font-weight: 600;
+  }
+  .statusbar .icons { display: flex; gap: 5px; align-items: center; opacity: .9; }
+  .statusbar .sig { display: flex; gap: 2px; align-items: flex-end; height: 11px; }
+  .statusbar .sig span { width: 3px; background: #fff; border-radius: 1px; }
+  .notch {
+    position: absolute; top: 11px; left: 50%; transform: translateX(-50%);
+    width: 92px; height: 26px; border-radius: 999px; background: #05070a; z-index: 5;
+  }
+  .nav { display: flex; align-items: center; justify-content: space-between; padding: 4px 18px 10px; flex: 0 0 auto; }
+  .nav h2 { font-size: 17px; font-weight: 650; }
+  .nav .act { color: var(--accent); font-size: 17px; }
+  .content { padding: 4px 14px 14px; display: flex; flex-direction: column; gap: 10px; overflow: hidden; flex: 1; }
+
+  /* 通用卡片与组件 */
+  .card { background: var(--card); border: 1px solid var(--stroke); border-radius: 18px; padding: 13px; }
+  .row { display: flex; align-items: center; gap: 10px; }
+  .between { justify-content: space-between; }
+  .muted { color: var(--t2); }
+  .dim { color: var(--t3); }
+  .mono { font-family: "SF Mono", Consolas, "Cascadia Mono", monospace; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 4px 9px; border-radius: 999px; font-size: 11px; font-weight: 500;
+    background: rgba(76,217,166,.12); color: var(--accent);
+  }
+  .badge i { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); display: inline-block; }
+  .badge.off { background: rgba(255,255,255,.05); color: var(--t3); }
+  .badge.off i { background: var(--t3); }
+  .bar { height: 6px; border-radius: 99px; background: rgba(255,255,255,.08); overflow: hidden; }
+  .bar > span { display: block; height: 100%; border-radius: 99px; }
+  .dot-icon {
+    width: 36px; height: 36px; border-radius: 12px; flex: 0 0 36px;
+    display: grid; place-items: center; font-size: 16px;
+    background: rgba(76,217,166,.14); color: var(--accent);
+  }
+  .dot-icon.blue { background: rgba(92,168,255,.14); color: var(--blue); }
+  .dot-icon.amber { background: rgba(255,184,77,.14); color: var(--amber); }
+  .dot-icon.red { background: rgba(255,107,107,.14); color: var(--red); }
+  .dot-icon.gray { background: rgba(255,255,255,.06); color: var(--t3); }
+
+  /* 概览 */
+  .hero { display: flex; flex-direction: column; gap: 11px; }
+  .hero-top { display: flex; align-items: center; gap: 10px; }
+  .hero h3 { font-size: 16px; font-weight: 700; }
+  .hero .model { font-size: 12px; color: var(--t2); margin-top: 2px; }
+  .hero-divider { height: 1px; background: rgba(255,255,255,.08); }
+  .hero-meta { display: flex; justify-content: space-between; gap: 8px; }
+  .meta-item { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .meta-item .k { font-size: 10px; color: var(--t3); }
+  .meta-item .v { font-size: 12px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .tile { background: var(--card); border: 1px solid var(--stroke); border-radius: 18px; padding: 12px; display: flex; flex-direction: column; gap: 9px; }
+  .tile .t-head { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--t2); font-weight: 500; }
+  .tile .t-head b { width: 6px; height: 6px; border-radius: 50%; }
+  .tile .big { font-size: 25px; font-weight: 750; letter-spacing: -.4px; font-variant-numeric: tabular-nums; }
+  .tile .sub { font-size: 10px; color: var(--t3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tile .rate { display: flex; align-items: center; gap: 5px; font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .tile .rate em { font-style: normal; font-size: 9px; font-weight: 700; }
+  .spark { height: 20px; width: 100%; display: block; }
+  .quick { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .quick .qa { background: var(--card); border: 1px solid var(--stroke); border-radius: 16px; padding: 11px 6px; display: flex; flex-direction: column; align-items: center; gap: 5px; font-size: 11px; font-weight: 550; }
+  .foot-note { text-align: center; font-size: 10px; color: var(--t3); margin-top: 2px; }
+
+  /* Tab bar */
+  .tabbar {
+    margin-top: auto; flex: 0 0 58px; display: flex; align-items: center; justify-content: space-around;
+    padding: 0 8px 12px; border-top: 1px solid rgba(255,255,255,.05); background: rgba(12,17,25,.92);
+  }
+  .tab { display: flex; flex-direction: column; align-items: center; gap: 3px; font-size: 10px; color: var(--t3); }
+  .tab .ic { font-size: 17px; line-height: 1; }
+  .tab.on { color: var(--accent); }
+
+  /* 设备 */
+  .stats3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .stat { background: var(--card); border: 1px solid var(--stroke); border-radius: 16px; padding: 10px 12px; display: flex; flex-direction: column; gap: 3px; }
+  .stat .k { font-size: 10px; color: var(--t3); }
+  .stat .v { font-size: 20px; font-weight: 750; font-variant-numeric: tabular-nums; }
+  .search { display: flex; align-items: center; gap: 8px; background: var(--card); border: 1px solid var(--stroke); border-radius: 14px; padding: 10px 12px; font-size: 13px; color: var(--t3); }
+  .dev { display: flex; align-items: center; gap: 11px; }
+  .dev .info { flex: 1; min-width: 0; }
+  .dev .name { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dev .mac { font-size: 10.5px; color: var(--t3); margin-top: 2px; }
+  .dev .right { text-align: right; }
+  .dev .ip { font-size: 12.5px; font-weight: 500; }
+  .dev .state { font-size: 10px; margin-top: 2px; color: var(--accent); }
+  .dev .state.off { color: var(--t3); }
+
+  /* 服务 */
+  .svc .name { font-size: 14px; font-weight: 600; }
+  .svc .meta { font-size: 10.5px; color: var(--t3); margin-top: 2px; }
+  .svc .meta b { color: var(--accent); font-weight: 500; }
+  .svc .more { color: var(--t2); font-size: 18px; width: 30px; height: 30px; display: grid; place-items: center; }
+
+  /* 终端 */
+  .pathbar { display: flex; align-items: center; gap: 8px; font-size: 12.5px; }
+  .file { display: flex; align-items: center; gap: 11px; padding: 11px 12px; }
+  .file .fname { flex: 1; font-size: 13px; }
+  .file .size { font-size: 10px; color: var(--t3); }
+  .file .chev { color: var(--t3); font-size: 11px; }
+  .hint { display: flex; flex-direction: column; gap: 6px; }
+  .hint .h-title { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; }
+  .hint p { font-size: 11px; color: var(--t2); line-height: 1.55; }
+
+  /* 设置 */
+  .sec-label { font-size: 12px; font-weight: 600; color: var(--t2); padding-left: 4px; margin-bottom: 7px; }
+  .list-card { padding: 0 13px; }
+  .list-card .line { padding: 12px 0; display: flex; align-items: center; gap: 10px; }
+  .list-card .line + .line { border-top: 1px solid rgba(255,255,255,.07); }
+  .radio { width: 18px; height: 18px; border-radius: 50%; border: 1.5px solid var(--t3); flex: 0 0 18px; }
+  .radio.on { border-color: var(--accent); background: radial-gradient(circle, var(--accent) 0 45%, transparent 50%); }
+  .switch { width: 42px; height: 25px; border-radius: 99px; background: var(--accent); position: relative; flex: 0 0 42px; }
+  .switch::after { content: ""; position: absolute; right: 2px; top: 2px; width: 21px; height: 21px; border-radius: 50%; background: #fff; }
+  .chevron { color: var(--t3); font-size: 14px; }
+  .danger { color: var(--red); font-size: 14px; font-weight: 550; display: flex; align-items: center; gap: 8px; padding: 12px 0; }
+
+  @media (max-width: 720px) {
+    body { padding: 20px 10px 40px; }
+    .device-chip { margin-left: 0; }
+  }
+</style>
+</head>
+<body>
+
+<div class="page-head">
+  <div class="brand">
+    <div class="brand-mark">◈</div>
+    <div>
+      <h1>RouterPocket · 界面预览</h1>
+      <p>路由口袋 · OpenWrt / iStoreOS 软路由控制台 · iOS 16+ 自签</p>
+    </div>
+  </div>
+  <div class="device-chip"><i></i> 适配设备：iStoreOS 22.03.7 · baytrail · 内核 5.10.221</div>
+</div>
+
+<div class="gallery">
+
+  <!-- ① 概览 -->
+  <div class="stage">
+    <div class="phone"><div class="screen">
+      <div class="notch"></div>
+      <div class="statusbar"><span>18:34</span><span class="icons"><span class="sig"><span style="height:4px"></span><span style="height:6px"></span><span style="height:8px"></span><span style="height:11px"></span></span> ᯤ ▮</span></div>
+      <div class="nav"><span></span><h2>概览</h2><span class="act">↻</span></div>
+      <div class="content">
+        <div class="card hero">
+          <div class="hero-top">
+            <div class="dot-icon">◉</div>
+            <div style="flex:1;min-width:0">
+              <h3>iStoreOS</h3>
+              <div class="model">baytrail baytrail</div>
+            </div>
+            <span class="badge"><i></i>在线</span>
+          </div>
+          <div class="hero-divider"></div>
+          <div class="hero-meta">
+            <div class="meta-item"><span class="k">运行时长</span><span class="v">25分51秒</span></div>
+            <div class="meta-item"><span class="k">固件</span><span class="v">iStoreOS 22.03.7</span></div>
+            <div class="meta-item"><span class="k">地址</span><span class="v mono">192.168.100.1</span></div>
+          </div>
+        </div>
+
+        <div class="tiles">
+          <div class="tile">
+            <div class="t-head"><b style="background:var(--blue)"></b>CPU 使用率</div>
+            <div class="big">30%</div>
+            <div class="bar"><span style="width:30%;background:var(--blue)"></span></div>
+            <div class="sub">负载 0.21 · 0.18 · 0.12</div>
+          </div>
+          <div class="tile">
+            <div class="t-head"><b style="background:var(--accent)"></b>内存使用率</div>
+            <div class="big">13%</div>
+            <div class="bar"><span style="width:13%;background:var(--accent)"></span></div>
+            <div class="sub">205 MB / 1.6 GB</div>
+          </div>
+          <div class="tile">
+            <div class="t-head"><b style="background:var(--amber)"></b>实时流量</div>
+            <div class="rate"><em style="color:var(--accent)">↓</em> 2.4 MB/s</div>
+            <div class="rate"><em style="color:var(--blue)">↑</em> 312 KB/s</div>
+            <svg class="spark" viewBox="0 0 120 20" preserveAspectRatio="none">
+              <polyline fill="none" stroke="#ffb84d" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"
+                points="0,16 8,14 16,17 24,10 32,12 40,6 48,9 56,4 64,8 72,3 80,7 88,11 96,6 104,9 112,5 120,8"/>
+            </svg>
+          </div>
+          <div class="tile">
+            <div class="t-head"><b style="background:var(--accent)"></b>CPU 温度</div>
+            <div class="big">33<span style="font-size:13px;color:var(--t3);font-weight:600"> °C</span></div>
+            <div class="bar"><span style="width:33%;background:var(--accent)"></span></div>
+            <div class="sub" style="color:var(--accent)">温度正常</div>
+          </div>
+        </div>
+
+        <div class="quick">
+          <div class="qa" style="color:var(--accent)"><span>↻</span>立即刷新</div>
+          <div class="qa" style="color:var(--blue)"><span>✦</span>释放缓存</div>
+          <div class="qa" style="color:var(--red)"><span>⏻</span>重启路由</div>
+        </div>
+        <div class="foot-note">每 3 秒自动刷新 · 最后更新 18:34:52</div>
+      </div>
+      <div class="tabbar">
+        <div class="tab on"><span class="ic">◔</span>概览</div>
+        <div class="tab"><span class="ic">▭</span>设备</div>
+        <div class="tab"><span class="ic">⚡</span>服务</div>
+        <div class="tab"><span class="ic">▸_</span>终端</div>
+        <div class="tab"><span class="ic">⚙</span>设置</div>
+      </div>
+    </div></div>
+    <div class="stage-label">① 概览 · 3 秒轮询</div>
+  </div>
+
+  <!-- ② 设备 -->
+  <div class="stage">
+    <div class="phone"><div class="screen">
+      <div class="notch"></div>
+      <div class="statusbar"><span>18:34</span><span class="icons"><span class="sig"><span style="height:4px"></span><span style="height:6px"></span><span style="height:8px"></span><span style="height:11px"></span></span> ᯤ ▮</span></div>
+      <div class="nav"><span></span><h2>设备</h2><span class="act" style="opacity:0">↻</span></div>
+      <div class="content">
+        <div class="stats3">
+          <div class="stat"><span class="k">总数</span><span class="v" style="color:var(--blue)">6</span></div>
+          <div class="stat"><span class="k">在线</span><span class="v" style="color:var(--accent)">5</span></div>
+          <div class="stat"><span class="k">离线</span><span class="v" style="color:var(--t2)">1</span></div>
+        </div>
+        <div class="search"><span>⌕</span>搜索主机名 / IP / MAC</div>
+
+        <div class="card dev">
+          <div class="dot-icon">▯</div>
+          <div class="info"><div class="name">iPhone-15</div><div class="mac mono">A4:83:E7:2C:1F:90</div></div>
+          <div class="right"><div class="ip mono">192.168.100.23</div><div class="state">在线</div></div>
+        </div>
+        <div class="card dev">
+          <div class="dot-icon">▤</div>
+          <div class="info"><div class="name">MacBook-Pro</div><div class="mac mono">F0:18:98:6B:0D:22</div></div>
+          <div class="right"><div class="ip mono">192.168.100.8</div><div class="state">在线</div></div>
+        </div>
+        <div class="card dev">
+          <div class="dot-icon">▣</div>
+          <div class="info"><div class="name">Xiaomi-TV</div><div class="mac mono">64:09:80:3A:EE:41</div></div>
+          <div class="right"><div class="ip mono">192.168.100.31</div><div class="state">在线</div></div>
+        </div>
+        <div class="card dev">
+          <div class="dot-icon gray">⌂</div>
+          <div class="info"><div class="name">ESP-32-客厅</div><div class="mac mono">24:6F:28:11:9A:C7</div></div>
+          <div class="right"><div class="ip mono">192.168.100.42</div><div class="state">在线</div></div>
+        </div>
+        <div class="card dev">
+          <div class="dot-icon gray">▭</div>
+          <div class="info"><div class="name">Unknown-8A:2C</div><div class="mac mono">D8:3A:DD:8A:2C:10</div></div>
+          <div class="right"><div class="ip mono">192.168.100.77</div><div class="state off">离线</div></div>
+        </div>
+        <div class="foot-note">数据来自 /tmp/dhcp.leases 与主机表</div>
+      </div>
+      <div class="tabbar">
+        <div class="tab"><span class="ic">◔</span>概览</div>
+        <div class="tab on"><span class="ic">▭</span>设备</div>
+        <div class="tab"><span class="ic">⚡</span>服务</div>
+        <div class="tab"><span class="ic">▸_</span>终端</div>
+        <div class="tab"><span class="ic">⚙</span>设置</div>
+      </div>
+    </div></div>
+    <div class="stage-label">② 设备 · 租约 + 主机表</div>
+  </div>
+
+  <!-- ③ 服务 -->
+  <div class="stage">
+    <div class="phone"><div class="screen">
+      <div class="notch"></div>
+      <div class="statusbar"><span>18:34</span><span class="icons"><span class="sig"><span style="height:4px"></span><span style="height:6px"></span><span style="height:8px"></span><span style="height:11px"></span></span> ᯤ ▮</span></div>
+      <div class="nav"><span></span><h2>服务</h2><span class="act" style="opacity:0">↻</span></div>
+      <div class="content">
+        <div class="stats3">
+          <div class="stat"><span class="k">服务总数</span><span class="v" style="color:var(--blue)">28</span></div>
+          <div class="stat"><span class="k">正在运行</span><span class="v" style="color:var(--accent)">11</span></div>
+          <div class="stat"><span class="k">筛选</span><span class="v" style="font-size:14px;color:var(--t2);padding-top:4px">运行中</span></div>
+        </div>
+        <div class="search"><span>⌕</span>搜索服务名，如 openclash / adguard</div>
+
+        <div class="card row svc">
+          <div class="dot-icon"><span style="font-size:11px">▶</span></div>
+          <div style="flex:1"><div class="name">openclash</div><div class="meta"><b>运行中</b> · 开机自启</div></div>
+          <div class="more">⋯</div>
+        </div>
+        <div class="card row svc">
+          <div class="dot-icon"><span style="font-size:11px">▶</span></div>
+          <div style="flex:1"><div class="name">adguardhome</div><div class="meta"><b>运行中</b> · 开机自启</div></div>
+          <div class="more">⋯</div>
+        </div>
+        <div class="card row svc">
+          <div class="dot-icon"><span style="font-size:11px">▶</span></div>
+          <div style="flex:1"><div class="name">dnsmasq</div><div class="meta"><b>运行中</b> · 开机自启</div></div>
+          <div class="more">⋯</div>
+        </div>
+        <div class="card row svc">
+          <div class="dot-icon"><span style="font-size:11px">▶</span></div>
+          <div style="flex:1"><div class="name">tailscale</div><div class="meta"><b>运行中</b> · 开机自启</div></div>
+          <div class="more">⋯</div>
+        </div>
+        <div class="card row svc">
+          <div class="dot-icon gray"><span style="font-size:11px">Ⅱ</span></div>
+          <div style="flex:1"><div class="name">smbd</div><div class="meta" style="color:var(--t3)">已停止</div></div>
+          <div class="more">⋯</div>
+        </div>
+        <div class="card row svc">
+          <div class="dot-icon gray"><span style="font-size:11px">Ⅱ</span></div>
+          <div style="flex:1"><div class="name">samba4</div><div class="meta" style="color:var(--t3)">已停止 · 开机自启</div></div>
+          <div class="more">⋯</div>
+        </div>
+        <div class="foot-note">⋯ 菜单：启动 / 停止 / 重启 / 开机自启（带确认）</div>
+      </div>
+      <div class="tabbar">
+        <div class="tab"><span class="ic">◔</span>概览</div>
+        <div class="tab"><span class="ic">▭</span>设备</div>
+        <div class="tab on"><span class="ic">⚡</span>服务</div>
+        <div class="tab"><span class="ic">▸_</span>终端</div>
+        <div class="tab"><span class="ic">⚙</span>设置</div>
+      </div>
+    </div></div>
+    <div class="stage-label">③ 服务 · rc list / rc init</div>
+  </div>
+
+  <!-- ④ 终端 -->
+  <div class="stage">
+    <div class="phone"><div class="screen">
+      <div class="notch"></div>
+      <div class="statusbar"><span>18:34</span><span class="icons"><span class="sig"><span style="height:4px"></span><span style="height:6px"></span><span style="height:8px"></span><span style="height:11px"></span></span> ᯤ ▮</span></div>
+      <div class="nav"><span class="act">‹</span><h2>终端</h2><span class="act">🌐</span></div>
+      <div class="content">
+        <div class="card pathbar"><span style="color:var(--amber)">▰</span><span class="mono" style="font-size:12.5px">/etc/config</span></div>
+
+        <div class="card file"><span style="color:var(--t2)">▤</span><span class="fname mono">dhcp</span><span class="size">1.4 KB</span></div>
+        <div class="card file"><span style="color:var(--t2)">▤</span><span class="fname mono">firewall</span><span class="size">6.2 KB</span></div>
+        <div class="card file"><span style="color:var(--t2)">▤</span><span class="fname mono">network</span><span class="size">2.1 KB</span></div>
+        <div class="card file"><span style="color:var(--t2)">▤</span><span class="fname mono">openclash</span><span class="size">8.7 KB</span></div>
+        <div class="card file"><span style="color:var(--t2)">▤</span><span class="fname mono">passwall</span><span class="size">3.3 KB</span></div>
+        <div class="card file"><span style="color:var(--t2)">▤</span><span class="fname mono">system</span><span class="size">0.9 KB</span></div>
+        <div class="card file"><span style="color:var(--t2)">▤</span><span class="fname mono">wireless</span><span class="size">1.1 KB</span></div>
+
+        <div class="card hint" style="margin-top:2px">
+          <div class="h-title"><span style="color:var(--accent)">▸_</span>需要交互式终端？</div>
+          <p>点右上角地球图标打开 LuCI 网页版，可访问 ttyd 终端（若已安装 luci-app-ttyd）和完整系统设置；App 会尝试用已保存密码自动登录。</p>
+        </div>
+      </div>
+      <div class="tabbar">
+        <div class="tab"><span class="ic">◔</span>概览</div>
+        <div class="tab"><span class="ic">▭</span>设备</div>
+        <div class="tab"><span class="ic">⚡</span>服务</div>
+        <div class="tab on"><span class="ic">▸_</span>终端</div>
+        <div class="tab"><span class="ic">⚙</span>设置</div>
+      </div>
+    </div></div>
+    <div class="stage-label">④ 终端 · 文件只读 + LuCI 网页</div>
+  </div>
+
+  <!-- ⑤ 设置 -->
+  <div class="stage">
+    <div class="phone"><div class="screen">
+      <div class="notch"></div>
+      <div class="statusbar"><span>18:34</span><span class="icons"><span class="sig"><span style="height:4px"></span><span style="height:6px"></span><span style="height:8px"></span><span style="height:11px"></span></span> ᯤ ▮</span></div>
+      <div class="nav"><span></span><h2>设置</h2><span class="act" style="opacity:0">↻</span></div>
+      <div class="content">
+        <div>
+          <div class="sec-label">路由器</div>
+          <div class="card list-card">
+            <div class="line">
+              <div class="radio on"></div>
+              <div style="flex:1;min-width:0"><div style="font-size:14px;font-weight:550">家里软路由</div><div class="dim mono" style="font-size:10.5px;margin-top:2px">root@192.168.100.1</div></div>
+              <span class="chevron">✎</span>
+            </div>
+            <div class="line">
+              <div class="radio"></div>
+              <div style="flex:1;min-width:0"><div style="font-size:14px;font-weight:550">公司测试机</div><div class="dim mono" style="font-size:10.5px;margin-top:2px">root@10.10.10.2</div></div>
+              <span class="chevron">✎</span>
+            </div>
+            <div class="line" style="color:var(--accent);font-size:14px;font-weight:550;gap:8px"><span>＋</span>添加路由器</div>
+          </div>
+        </div>
+
+        <div>
+          <div class="sec-label">安全</div>
+          <div class="card list-card">
+            <div class="line">
+              <div style="flex:1"><div style="font-size:14px;font-weight:550">面容 ID / 触控 ID 解锁</div><div class="dim" style="font-size:11px;margin-top:3px">从后台返回时需要解锁，密码存系统钥匙串</div></div>
+              <div class="switch"></div>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="sec-label">连接</div>
+          <div class="card list-card">
+            <div class="line"><span class="danger">⏻ 断开当前连接</span></div>
+          </div>
+        </div>
+
+        <div>
+          <div class="sec-label">关于</div>
+          <div class="card" style="display:flex;flex-direction:column;gap:5px">
+            <div style="font-size:13px;font-weight:600">RouterPocket 0.1.0</div>
+            <div class="dim" style="font-size:11px;line-height:1.5">OpenWrt / iStoreOS 局域网控制台 · iOS 16+<br>通过 /ubus 与 rpcd 通信，不依赖云端</div>
+          </div>
+        </div>
+      </div>
+      <div class="tabbar">
+        <div class="tab"><span class="ic">◔</span>概览</div>
+        <div class="tab"><span class="ic">▭</span>设备</div>
+        <div class="tab"><span class="ic">⚡</span>服务</div>
+        <div class="tab"><span class="ic">▸_</span>终端</div>
+        <div class="tab on"><span class="ic">⚙</span>设置</div>
+      </div>
+    </div></div>
+    <div class="stage-label">⑤ 设置 · 多配置 / 生物识别</div>
+  </div>
+
+</div>
+</body>
+</html>

@@ -1,0 +1,125 @@
+import Foundation
+
+// MARK: - 路由器配置
+
+struct RouterProfile: Identifiable, Codable, Equatable, Hashable {
+    var id: UUID = UUID()
+    var name: String
+    var host: String                 // 192.168.100.1 / router.lan / https://router.example.com
+    var username: String = "root"
+    var useTLS: Bool = false
+    var allowSelfSigned: Bool = false
+    var port: Int? = nil
+
+    /// 规范化后的基础地址，例如 http://192.168.100.1
+    var baseURL: URL? {
+        var s = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        if !s.lowercased().hasPrefix("http://"), !s.lowercased().hasPrefix("https://") {
+            s = (useTLS ? "https://" : "http://") + s
+        }
+        guard var comps = URLComponents(string: s) else { return nil }
+        if let port { comps.port = port }
+        return comps.url
+    }
+}
+
+// MARK: - 系统概览
+
+struct SystemSnapshot: Equatable {
+    var hostname: String = "OpenWrt"
+    var model: String = "—"
+    var release: String = "—"
+    var uptime: TimeInterval = 0
+    var load: [Double] = [0, 0, 0]
+    var memTotal: Int64 = 0
+    var memFree: Int64 = 0
+    var memAvailable: Int64?
+    var memBuffered: Int64 = 0
+    var memCached: Int64 = 0
+    var swapTotal: Int64 = 0
+    var swapFree: Int64 = 0
+    var temperature: Double?
+    var cpuPercent: Double = 0      // 0...1，采样 /proc/stat 得到
+    var rxBytes: Int64 = 0
+    var txBytes: Int64 = 0
+    var rxRate: Double = 0          // bytes/s
+    var txRate: Double = 0          // bytes/s
+
+    var memUsedPercent: Double {
+        guard memTotal > 0 else { return 0 }
+        let avail = memAvailable ?? (memFree + memBuffered + memCached)
+        return max(0, min(1, Double(memTotal - avail) / Double(memTotal)))
+    }
+
+    var memUsed: Int64 {
+        Int64(Double(memTotal) * memUsedPercent)
+    }
+}
+
+// MARK: - 终端设备
+
+struct ClientDevice: Identifiable, Equatable {
+    var mac: String
+    var ip: String
+    var hostname: String
+    var expires: Date?
+
+    var id: String { mac.isEmpty ? ip : mac }
+
+    var displayName: String {
+        hostname.isEmpty ? "未知设备" : hostname
+    }
+
+    var isOnline: Bool {
+        guard let expires else { return true }
+        return expires > Date()
+    }
+}
+
+// MARK: - 服务
+
+struct RouterService: Identifiable, Equatable {
+    var name: String
+    var running: Bool
+    var enabled: Bool
+
+    var id: String { name }
+}
+
+// MARK: - 文件
+
+struct RouterFile: Identifiable, Equatable {
+    var name: String
+    var path: String
+    var isDirectory: Bool
+    var size: Int64
+
+    var id: String { path }
+}
+
+// MARK: - 字典取值辅助（ubus 返回的 JSON 是 [String: Any]）
+
+extension Dictionary where Key == String, Value == Any {
+    func int64(_ key: String) -> Int64 {
+        if let n = self[key] as? NSNumber { return n.int64Value }
+        if let s = self[key] as? String, let v = Int64(s) { return v }
+        return 0
+    }
+
+    func double(_ key: String) -> Double {
+        if let n = self[key] as? NSNumber { return n.doubleValue }
+        if let s = self[key] as? String, let v = Double(s) { return v }
+        return 0
+    }
+
+    func string(_ key: String) -> String {
+        if let s = self[key] as? String { return s }
+        if let n = self[key] as? NSNumber { return n.stringValue }
+        return ""
+    }
+
+    func dict(_ key: String) -> [String: Any] {
+        self[key] as? [String: Any] ?? [:]
+    }
+}
