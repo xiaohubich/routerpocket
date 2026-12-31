@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import LocalAuthentication
+import WidgetKit
 
 /// 路由器侧 rpcd 助手（routerpocket 对象）的检测状态
 enum HelperStatus {
@@ -68,6 +69,8 @@ final class AppStore: ObservableObject {
     /// 路由助手 fs_read 单次最多返回的字节数（由 fs_list 的 max_read 字段告知）。
     /// 旧版助手没有该字段，按 64 KB 处理；新助手为 384 KB。
     private var fileReadChunkLimit = 65536
+    /// 上次请求桌面小组件刷新时间线的时间（节流，避免透支 WidgetKit 刷新预算）
+    private var lastWidgetReload = Date.distantPast
 
     private var client: UbusClient?
     private var lastTrafficSample: (rx: Int64, tx: Int64, at: Date)?
@@ -248,6 +251,7 @@ final class AppStore: ObservableObject {
         fileReadChunkLimit = 65536
         cpuSource = .probing
         cpuUnavailable = false
+        clearWidgetSnapshot()
     }
 
     func friendly(_ error: Error) -> String {
@@ -425,7 +429,7 @@ final class AppStore: ObservableObject {
     // MARK: 路由助手（routerpocket）
 
     private func fetchHelperStats(_ client: UbusClient) async -> HelperStats? {
-        guard let raw = try? await client.call(RouterHelper.object, "stats", [:], reloginOnDenied: false),
+        guard let raw = try? await client.call(RouterHelper.object, "stats", [:], reloginOnDenied: true),
               let dict = raw as? [String: Any] else { return nil }
         let cpuNums = dict.string("cpu").split(separator: " ").compactMap { Double($0) }
         let temps = (dict["temps"] as? [NSNumber])?.map { $0.doubleValue } ?? []
@@ -476,11 +480,46 @@ final class AppStore: ObservableObject {
             }
         }
         lastTrafficSample = (sample.rx, sample.tx, now)
+        publishWidgetSnapshot()
+    }
+
+    // MARK: 桌面小组件快照（App Group 共享 UserDefaults；没权限时静默跳过）
+
+    /// 把最新上下行速率与 24 点曲线写入共享存储，供「实时网速」小组件读取。
+    /// App 在前台每 3 秒采样一次，但 WidgetKit 刷新按 8 秒节流。
+    private func publishWidgetSnapshot() {
+        let snapshot = WidgetShared.Snapshot(connected: isLoggedIn,
+                                             hostname: system.hostname,
+                                             routerName: activeProfile?.name ?? "",
+                                             downRate: system.rxRate,
+                                             upRate: system.txRate,
+                                             downHistory: Array(trafficHistory.suffix(24)),
+                                             upHistory: Array(historyTX.suffix(24)),
+                                             updatedAt: Date())
+        WidgetShared.save(snapshot)
+        let now = Date()
+        if now.timeIntervalSince(lastWidgetReload) >= 8 {
+            lastWidgetReload = now
+            WidgetCenter.shared.reloadTimelines(ofKind: WidgetShared.kind)
+        }
+    }
+
+    private func clearWidgetSnapshot() {
+        WidgetShared.save(WidgetShared.Snapshot(connected: false,
+                                                hostname: "",
+                                                routerName: "",
+                                                downRate: 0,
+                                                upRate: 0,
+                                                downHistory: [],
+                                                upHistory: [],
+                                                updatedAt: Date()))
+        lastWidgetReload = Date.distantPast
+        WidgetCenter.shared.reloadTimelines(ofKind: WidgetShared.kind)
     }
 
     private func readTrafficCounters(_ client: UbusClient) async -> (rx: Int64, tx: Int64)? {
         // 优先 luci-rpc：root 会话有 ACL，不受 file.read 路径白名单限制
-        if let raw = try? await client.call("luci-rpc", "getNetworkDevices", [:], reloginOnDenied: false),
+        if let raw = try? await client.call("luci-rpc", "getNetworkDevices", [:], reloginOnDenied: true),
            let map = raw as? [String: Any] {
             var rx: Int64 = 0
             var tx: Int64 = 0
@@ -566,7 +605,7 @@ final class AppStore: ObservableObject {
         }
 
         // 3. 兜底：部分固件的 luci-rpc 扩展接口
-        if let raw = try? await client.call("luci-rpc", "getTempInfo", [:], reloginOnDenied: false),
+        if let raw = try? await client.call("luci-rpc", "getTempInfo", [:], reloginOnDenied: true),
            let map = raw as? [String: Any] {
             for (_, value) in map {
                 if let v = value as? NSNumber, v.doubleValue > 0, v.doubleValue < 150 {
@@ -603,7 +642,7 @@ final class AppStore: ObservableObject {
         var result: [String: ClientDevice] = [:]
 
         // 1. 新版 luci-rpc 租约接口（22.03 已提供 getDHCPLeases，且 root 会话有 ACL）
-        if let raw = try? await client.call("luci-rpc", "getDHCPLeases", [:], reloginOnDenied: false),
+        if let raw = try? await client.call("luci-rpc", "getDHCPLeases", [:], reloginOnDenied: true),
            let leases = raw as? [[String: Any]] {
             for lease in leases {
                 let mac = lease.string("macaddr").lowercased()
@@ -634,7 +673,7 @@ final class AppStore: ObservableObject {
         }
 
         // 3. getHostHints 补全主机名 / 静态 IP
-        if let raw = try? await client.call("luci-rpc", "getHostHints", [:], reloginOnDenied: false),
+        if let raw = try? await client.call("luci-rpc", "getHostHints", [:], reloginOnDenied: true),
            let hints = raw as? [String: Any] {
             for (mac, value) in hints {
                 guard let info = value as? [String: Any] else { continue }
@@ -678,7 +717,7 @@ final class AppStore: ObservableObject {
         defer { isLoadingServices = false }
 
         // 1) 路由助手：一次完成，不逐个启动脚本
-        if let raw = try? await client.call(RouterHelper.object, "services", [:], reloginOnDenied: false),
+        if let raw = try? await client.call(RouterHelper.object, "services", [:], reloginOnDenied: true),
            let list = Self.parseServices(raw), !list.isEmpty {
             services = list
             servicesError = nil
@@ -764,7 +803,7 @@ final class AppStore: ObservableObject {
 
         // 1. 优先路由助手（routerpocket.drop_caches）：不依赖 file.exec 白名单
         do {
-            let raw = try await client.call(RouterHelper.object, "drop_caches", [:], reloginOnDenied: false)
+            let raw = try await client.call(RouterHelper.object, "drop_caches", [:], reloginOnDenied: true)
             if let dict = raw as? [String: Any], let reason = dict["error"] as? String, !reason.isEmpty {
                 return "释放缓存失败：\(reason)"
             }
@@ -801,7 +840,7 @@ final class AppStore: ObservableObject {
                             timeout: TimeInterval = 15) async throws -> [String: Any] {
         guard let client else { throw UbusError(code: 6, message: "尚未登录") }
         do {
-            let raw = try await client.call(RouterHelper.object, method, params, reloginOnDenied: false, timeout: timeout)
+            let raw = try await client.call(RouterHelper.object, method, params, reloginOnDenied: true, timeout: timeout)
             guard let dict = raw as? [String: Any] else {
                 throw UbusError(code: -3, message: "路由助手返回格式异常")
             }
@@ -813,7 +852,7 @@ final class AppStore: ObservableObject {
             return dict
         } catch let error as UbusError where error.code == 3 || error.code == 4 {
             if method.hasPrefix("fs_") { fileHelperReady = false }
-            throw UbusError(code: error.code, message: "文件管理需要新版路由助手：请到「设置 → 路由助手」复制安装命令，在路由器上执行一次后重试")
+            throw UbusError(code: error.code, message: "此功能需要新版路由助手：请到「设置 → 路由助手」复制安装命令，在路由器上执行一次后重试")
         } catch {
             throw error
         }
@@ -1053,6 +1092,59 @@ final class AppStore: ObservableObject {
             _ = try? await helperCall("fs_write", ["path_hex": pathHex, "mode": "abort"], timeout: 8)
             throw error
         }
+    }
+
+    // MARK: 流量明细（路由助手 traffic_detail）
+
+    func fetchTrafficDetail() async throws -> TrafficDetailSample {
+        let dict = try await helperCall("traffic_detail", [:], timeout: 15)
+        var interfaces: [TrafficInterfaceSample] = []
+        for item in dict["interfaces"] as? [[String: Any]] ?? [] {
+            let name = item.string("name")
+            guard !name.isEmpty else { continue }
+            let state = item.string("up")
+            let speed = item.int64("speed")
+            let wireless = (item["wireless"] as? NSNumber)?.boolValue ?? (item["wireless"] as? Bool) ?? false
+            interfaces.append(TrafficInterfaceSample(name: name,
+                                                     rx: item.int64("rx"),
+                                                     tx: item.int64("tx"),
+                                                     rxPackets: item.int64("rx_packets"),
+                                                     txPackets: item.int64("tx_packets"),
+                                                     up: state == "up" || state == "unknown",
+                                                     wireless: wireless,
+                                                     speed: Int(max(0, min(speed, 1_000_000)))))
+        }
+        let ct = dict.dict("conntrack")
+        let available = (ct["available"] as? NSNumber)?.boolValue ?? (ct["available"] as? Bool) ?? false
+        let acct = (ct["acct"] as? NSNumber)?.boolValue ?? (ct["acct"] as? Bool) ?? false
+        var connections: [TrafficConnectionSample] = []
+        for c in ct["entries"] as? [[String: Any]] ?? [] {
+            connections.append(TrafficConnectionSample(proto: c.string("proto"),
+                                                       src: c.string("src"),
+                                                       dst: c.string("dst"),
+                                                       sport: Int(c.int64("sport")),
+                                                       dport: Int(c.int64("dport")),
+                                                       state: c.string("state"),
+                                                       packets: c.int64("packets"),
+                                                       bytes: c.int64("bytes"),
+                                                       rpackets: c.int64("rpackets"),
+                                                       rbytes: c.int64("rbytes")))
+        }
+        var arp: [String: String] = [:]
+        for a in dict["arp"] as? [[String: Any]] ?? [] {
+            let ip = a.string("ip")
+            let mac = a.string("mac")
+            if !ip.isEmpty, !mac.isEmpty { arp[ip] = mac.lowercased() }
+        }
+        let ts = dict.double("time")
+        return TrafficDetailSample(time: ts > 0 ? Date(timeIntervalSince1970: ts) : Date(),
+                                   interfaces: interfaces,
+                                   conntrackAvailable: available,
+                                   acct: acct,
+                                   count: Int(ct.int64("count")),
+                                   max: Int(ct.int64("max")),
+                                   connections: connections,
+                                   arp: arp)
     }
 
     // MARK: 新建 / 重命名 / 删除

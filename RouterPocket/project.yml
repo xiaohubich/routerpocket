@@ -17,23 +17,54 @@ targets:
     deploymentTarget: "16.0"
     sources:
       - path: Sources
+      - path: Shared
+    dependencies:
+      - target: RouterPocketWidget
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.routerpocket.app
         PRODUCT_NAME: RouterPocket
         INFOPLIST_FILE: Info.plist
         GENERATE_INFOPLIST_FILE: NO
-        MARKETING_VERSION: "0.5.0"
-        CURRENT_PROJECT_VERSION: "5"
+        MARKETING_VERSION: "0.6.0"
+        CURRENT_PROJECT_VERSION: "6"
         TARGETED_DEVICE_FAMILY: "1"
         IPHONEOS_DEPLOYMENT_TARGET: "16.0"
         SWIFT_VERSION: "5.0"
+        CODE_SIGN_ENTITLEMENTS: RouterPocket.entitlements
+
+  RouterPocketWidget:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: WidgetSources
+        excludes:
+          - "Info.plist"
+          - "*.entitlements"
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.routerpocket.app.widget
+        PRODUCT_NAME: RouterPocketWidget
+        INFOPLIST_FILE: WidgetSources/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        MARKETING_VERSION: "0.6.0"
+        CURRENT_PROJECT_VERSION: "6"
+        TARGETED_DEVICE_FAMILY: "1"
+        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        SWIFT_VERSION: "5.0"
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        CODE_SIGN_ENTITLEMENTS: WidgetSources/RouterPocketWidget.entitlements
 
 schemes:
   RouterPocket:
     build:
       targets:
         RouterPocket: all
+        RouterPocketWidget: all
     run:
       config: Debug
     archive:

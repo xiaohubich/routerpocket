@@ -140,7 +140,7 @@ struct HelperInstallSheet: View {
                     checkOK = ok
                     if ok {
                         checkMessage = store.fileHelperReady
-                            ? "检测成功：CPU、温度、释放缓存、服务列表与文件管理已启用"
+                            ? "检测成功：CPU、温度、释放缓存、服务列表、文件管理与流量明细已启用"
                             : "检测到旧版助手（CPU / 服务可用），文件管理需要新版：请重新复制上面的命令执行一次"
                     } else {
                         checkMessage = "还没检测到助手。确认命令完整执行、看到 installed 输出后再试"

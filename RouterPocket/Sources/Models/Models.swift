@@ -129,6 +129,46 @@ struct RemoteEntry: Identifiable, Equatable {
     var isDirectory: Bool { kind == .directory }
 }
 
+// MARK: - 流量明细（路由助手 traffic_detail）
+
+struct TrafficInterfaceSample: Equatable {
+    let name: String
+    let rx: Int64
+    let tx: Int64
+    let rxPackets: Int64
+    let txPackets: Int64
+    let up: Bool
+    let wireless: Bool
+    let speed: Int
+}
+
+struct TrafficConnectionSample: Equatable {
+    let proto: String
+    let src: String
+    let dst: String
+    let sport: Int
+    let dport: Int
+    let state: String
+    let packets: Int64
+    let bytes: Int64          // 原始方向：src → dst
+    let rpackets: Int64
+    let rbytes: Int64         // 应答方向：dst → src
+
+    /// 同一条连接的稳定标识（跨采样对比增量用）
+    var identity: String { "\(proto)|\(src):\(sport)|\(dst):\(dport)" }
+}
+
+struct TrafficDetailSample: Equatable {
+    let time: Date
+    let interfaces: [TrafficInterfaceSample]
+    let conntrackAvailable: Bool
+    let acct: Bool            // 是否启用了连接字节计数
+    let count: Int
+    let max: Int
+    let connections: [TrafficConnectionSample]
+    let arp: [String: String] // ip -> mac
+}
+
 // MARK: - 字典取值辅助（ubus 返回的 JSON 是 [String: Any]）
 
 extension Dictionary where Key == String, Value == Any {

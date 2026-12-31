@@ -12,9 +12,12 @@
 ```mermaid
 flowchart LR
     subgraph iPhone["iPhone · RouterPocket（SwiftUI）"]
-        V[Views\n概览 / 设备 / 服务 / 文件 / 设置] --> S[AppStore @MainActor]
+        V[Views\n概览 / 设备 / 服务 / 文件 / 设置\n流量明细] --> S[AppStore @MainActor]
         F[FileBrowserModel\n浏览 / 上传 / 重命名 / 删除] --> S
+        T[TrafficDetailModel\n每 2 秒采样 / 增量算速率] --> S
         V --> F
+        V --> T
+        S -->|"App Group 快照\n仅速率 / 主机名 / 曲线"| WG[WidgetKit 扩展\n实时网速小组件]
         S --> C[UbusClient actor\nJSON-RPC over /ubus]
         S --> K[KeychainStore]
         S --> L[LocalAuthentication]
@@ -22,15 +25,15 @@ flowchart LR
     end
     subgraph Router["iStoreOS 22.03.7"]
         U[uhttpd + mod-ubus\n/ubus] --> R[rpcd\nsession / system / rc\nfile / luci-rpc]
-        R --> H[路由助手\n/usr/libexec/rpcd/routerpocket\nstats / drop_caches / read / services\nfs_mounts / fs_list / fs_read / fs_write / fs_mkdir / fs_rename / fs_delete]
+        R --> H[路由助手\n/usr/libexec/rpcd/routerpocket\nstats / drop_caches / read / services / traffic_detail\nfs_mounts / fs_list / fs_read / fs_write / fs_mkdir / fs_rename / fs_delete]
         W --> C2[LuCI / ttyd]
     end
     C -->|"POST /ubus (HTTP/HTTPS)"| U
     C2 -->|"HTTP"| Router
 ```
 
-- 单进程、无第三方依赖，只依赖系统框架（SwiftUI / WebKit / LocalAuthentication / Security）。
-- `UbusClient` 是 actor：登录换取 `ubus_rpc_session` 后串行发送 JSON-RPC `call`，避免会话竞争。
+- 主 App 无第三方依赖，只依赖系统框架（SwiftUI / WebKit / LocalAuthentication / Security / WidgetKit）。
+- `UbusClient` 是 actor：登录换取 `ubus_rpc_session`，JSON-RPC `call` 通过任务组发送；大文件读取按最多 4 路并发（rpcd 脚本调用是异步回调，不阻塞事件循环）。
 - `AppStore` 是 `@MainActor ObservableObject`，所有 UI 状态与轮询都在主线程合并，业务解析逻辑集中在 `refresh*` 方法。
 - 网络配置用 `URLSessionConfiguration.ephemeral`，不落盘 Cookie；HTTPS 自签证书仅在用户显式打开时由 `TLSDelegate` 放行。
 - 每次调用默认 8 秒超时（`call(..., timeout:)` 用任务组与 `Task.sleep` 竞速实现，超时即取消请求并报错误 7）；`rc.list`、`rc.init` 这类会 fork 脚本的慢接口单独放宽到 25 / 30 秒，同时把 HTTP 会话层超时放宽到 30 秒，避免误杀。
@@ -44,6 +47,7 @@ flowchart LR
 | 运行时长 / 负载 / 内存 / Swap | `system.info` | `uptime`、`load[3]`、`memory.{total,free,buffered,cached,available}`、`swap` | — |
 | CPU 使用率 | `routerpocket.stats`（助手读取 `/proc/stat` 首行） | 返回 user nice system idle iowait irq softirq steal，前 8 列求和得 total，`idle+iowait` 得 idle，两次采样差分 `(Δtotal-Δidle)/Δtotal` | `file.read /proc/stat`（旧固件）；两者都被拒时界面显示 `— / 需安装路由助手`，不再误报 0% |
 | 实时流量 | `luci-rpc getNetworkDevices` 的 `stats` | 只取 `eth*/en*/wan*/pppoe*/wlan*`，排除 `lo/br-/veth/docker/tun/wg…`，两次采样差分 | `file.read /proc/net/dev`（按网卡前缀优先级解析） |
+| 流量明细 | `routerpocket.traffic_detail` | 助手一次返回 `interfaces[]`（/proc/net/dev，含 operstate / speed / 是否无线）、`conntrack{available,acct,count,max,entries[]}`（/proc/net/nf_conntrack，每项含协议、双向五元组、TCP 状态、双向 packets/bytes，最多 300 条且优先有流量的）与 `arp[]`。App 端 `TrafficDetailModel` 每 2 秒采样：接口按计数差算速率；连接按 `proto|src:sport|dst:dport` 匹配上次字节数，正向增量归到客户端得到每设备上下行速率，连接关闭不会产生负速率；累计字节为该设备全部活跃连接之和 | 旧助手没有该方法（错误 3 / 4）时页面显示“需要新版路由助手”与重新检测；无 `/proc/net/nf_conntrack` 时仅显示接口流量 |
 | CPU 温度 | `routerpocket.stats` 的 `temps[]` | 助手扫描 `thermal_zone{0..2}` 与 `hwmon{0..2}/temp1_input`；>200 视为毫度除以 1000 | `file.read` 同路径 sysfs → `luci-rpc getTempInfo`（若固件提供） |
 | 在线设备 | `luci-rpc getDHCPLeases` + `getHostHints` | 租约取 `macaddr/ipaddr/hostname/expires`；主机表补名字与静态 IP；展示名优先级：自定义备注 → 主机名 → “未知设备” | `file.read /tmp/dhcp.leases`（`expiry mac ip hostname clientid`） |
 | 服务列表 | `routerpocket.services`（助手一次扫描 `/etc/init.d`、`/etc/rc.d/S??*` 与 `ubus call service list`，awk 扫描 JSON 深度 4 的 `instances.*.running`） | 兼容两种结构：`{services:{...}}` 或直接 `{name:{running,enabled}}` | `rc.list`（25 秒超时）。原生 `rc.list` 会对每个脚本顺序 fork `running`（rpcd `rc.c`，每个 3 秒兜底），iStoreOS 上百个服务常超过 8 秒，v0.2.0 因而总是超时报空白；两者都失败时页面显示原因 + 「重新读取」 |
@@ -66,7 +70,7 @@ flowchart LR
 3. 概览页 `.task` 进入 3 秒循环 `refreshQuick()`（`system.info` + CPU 差分 + 流量差分）。离开页面 Task 自动取消。
 4. CPU 采样通道一次性探测：先试 `routerpocket.stats` → 成功则后续都走助手；失败（对象不存在）退回 `file.read /proc/stat`；再失败标记 `unavailable`，之后不再重复请求，界面显示 `— / 需安装路由助手`。手动刷新 / 下拉刷新 / 「重新检测」会重新探测。
 5. 首次采样只记录基线不出值，第二次起显示 CPU 使用率与速率；`trafficHistory` 保留最近 40 个点画迷你曲线。
-6. 会话失效恢复：需要 ACL 的调用若返回 ubus 错误 6，`UbusClient` 用内存里保留的凭据静默重登并重试一次（`performLogin`）；对已知会被 ACL 合法拒绝的 `file.*` / 助手探测调用传 `reloginOnDenied: false`，避免无谓重登。
+6. 会话失效恢复：会话 5 分钟空闲后过期，rpcd 层返回 ubus 错误 6，uhttpd 则在调用对象之前先校验会话并直接返回 JSON-RPC 错误 -32002 “Access denied”。`UbusClient.call` 对这两种错误都先静默重登再重试一次（`reloginOnDenied: true`，用于助手与 `luci-rpc` 调用）；只有已知会被 ACL 合法拒绝的 `file.*` 调用传 `false`，避免无谓重登。
 
 ### 4.2 状态模型
 
@@ -86,7 +90,23 @@ flowchart LR
 - **限制**：单文件 64 MB（ubus 分块往返耗时与内存折中）；单次上传串行处理多文件；不提供移动 / 复制粘贴 / 批量选择；含换行符的文件名不支持。
 - **权限与安全**：写操作位于主列表长按菜单（重命名 / 复制路径 / 删除）与预览菜单，删除有破坏性确认并说明文件夹将递归删除；助手侧拒绝操作根级目录与挂载点，`..` 路径直接判非法；App 不缓存目录与文件内容，预览关闭即释放。
 
-### 4.4 路由助手（routerpocket）协议与安装
+### 4.4 流量明细与桌面网速小组件
+
+- **入口**：概览页「实时流量」卡片整体为 `NavigationLink`，底部有「流量明细 ›」提示，进入 `TrafficDetailView`。
+- **流量明细**（`Features/Traffic/TrafficDetailModel.swift` + `TrafficDetailView.swift`）：
+  - 顶部「实时网速」：与概览页同一口径（`store.system.rxRate / txRate`），双线迷你曲线（下载青绿、上传蓝色，共用纵轴峰值），每 2 秒采样。
+  - 「接口流量」：过滤 veth / docker / ifb 等虚拟口，按 WAN → 物理口 → 网桥 → 无线 → VPN 排序；显示速率、累计收发、operstate、链路速率（Mbps）。
+  - 「设备流量」：优先用设备列表（备注 → 主机名 → 未知设备）与 ARP 补全；按当前上下行速率降序，显示活跃连接数、连接累计字节。路由器自身发起的连接单独归为“路由器自身”。
+  - 「活跃连接」：显示前 80 条（页面渲染前 50），按连接总字节降序；协议徽标、本机 → 远端、状态、客户端视角的 ↓ / ↑ 字节。
+  - 助手侧：`traffic_detail` 读取 `/proc/net/dev`、`/proc/net/nf_conntrack`、`/proc/net/arp`；若 `/proc/sys/net/netfilter/nf_conntrack_acct` 为 0 会写入 1（只对之后的新连接生效；内核不支持则忽略），返回 `acct` 标志，未开启时页面提示只能看连接列表。
+  - 已知限制：开启软件 / 硬件流量卸载后已卸载连接不再更新 conntrack 字节，设备排行会偏低；连接关闭后其累计字节从排行中消失（速率按增量计算不受影响）。
+- **桌面小组件**（`WidgetSources/RouterPocketWidget.swift`，独立扩展 target `RouterPocketWidget`）：
+  - 支持 `.systemSmall`、`.systemMedium` 与锁屏 `.accessoryRectangular`；标题显示路由器配置名（或主机名），下载 / 上传速率、下载迷你曲线、更新时间；无快照时显示“打开 App 连接”。
+  - 数据流：App 的 `refreshTraffic()` 每次采样后把 `WidgetShared.Snapshot`（连接状态、主机名、配置名、上下行速率、最近 24 点曲线、时间）写入 App Group `group.com.routerpocket.app` 的共享 UserDefaults（`Shared/WidgetShared.swift`，App 与扩展共同编译），并以 8 秒节流调用 `WidgetCenter.reloadTimelines`；断开连接时写入 `connected=false` 快照。
+  - 时间线策略：`getTimeline` 返回当前快照并请求 60 秒后刷新，实际刷新频率由系统预算决定；真正“实时”只在 App 前台运行时（约 8 秒一次）。快照只包含速率 / 主机名，不含密码、会话或设备明细。
+  - 签名注意：App 与扩展各带 `com.apple.security.application-groups` entitlement。未签名 IPA 需要签名工具保留 App Group 权限（TrollStore / 带 App Groups 能力的证书）；若签名方式剥离了该权限，小组件仍可添加但只能显示“打开 App 连接”占位。
+
+### 4.5 路由助手（routerpocket）协议与安装
 
 OpenWrt 22.03 的 rpcd 对 `file` 插件做了两层白名单：ubus 方法层（`file` 的 `list/read/write/exec` 按 `luci-base` 等 ACL 组分配）和路径/命令层（`"file": {"/sbin/reboot": ["exec"], "/etc/config": …}`）。`uhttpd-mod-ubus` 会把当前会话 ID 注入调用参数（`ubus_rpc_session`），因此 `file.exec` 的命令会按会话 ACL 逐字匹配，`/bin/sh -c "…drop_caches"` 与 `/proc/stat` 读取都会被拒（错误 6）。rpcd 的脚本插件（`/usr/libexec/rpcd/*`，`plugin.c`）则由脚本自身负责权限，不经过 `file` 白名单，因此助手是唯一稳定解。
 
@@ -98,6 +118,7 @@ OpenWrt 22.03 的 rpcd 对 `file` 插件做了两层白名单：ubus 方法层�
 | `stats` | `{"cpu":"u n s i w irq sirq steal","temps":[45000,…]}`，只输出数字，无转义问题 |
 | `drop_caches` | `sync` + `echo 3 > /proc/sys/vm/drop_caches`，返回 `{"ok":true}` 或 `{"error":"…"}` |
 | `read` | 入参 `{"path":"/etc/config/network"}`；仅普通文件，`head -c 131072` 截断，awk 逐字符做 JSON 转义（反斜杠 / 引号 / 制表符 / 换行），返回 `{"data":"…"}` |
+| `traffic_detail` | 不需入参；`/proc/net/dev`（awk 取 非 lo 接口 rx/tx 字节与包数，sh 逐口读 sysfs operstate/speed/wireless）；`/proc/net/nf_conntrack`（awk 逐行解析两方向五元组与 packets/bytes，先输出有字节的连接、再补空闲连接，共最多 300 条）；`/proc/net/arp` 过滤 `0x0` 与全零 MAC；返回 `{"time":…,"interfaces":[…],"conntrack":{"available":…,"acct":…,"count":…,"max":…,"entries":[…]},"arp":[…]}` |
 | `services` | 不需入参；运行状态来自 `ubus call service list`（awk 字符扫描跟踪对象深度，只认 `instances.<inst>.running=true`，不会被 `data`/`env` 里的同名字段误判），自启状态来自 `/etc/rc.d/S??<name>` 可执行文件；返回 `{"services":{"<name>":{"running":bool,"enabled":bool}}}`，全程无逐服务 fork |
 | `fs_mounts` | `df -kP`（失败回退 `df -k`）→ awk 过滤伪文件系统与 `/proc,/sys,/dev,/tmp,/rom` 下的挂载，返回 `{"mounts":[{fs,mount,total,used,avail}]}`（KB × 1024，避免单位歧义） |
 | `fs_list` | 入参 `{"path_hex":"<UTF-8 十六进制路径>"}`；`[ -d ]` 预检后 `ls -lanA` 交给 awk 生成 `{"max_read":393216,"entries":[{name,type,size,mtime,target?}]}`（`max_read` 为 fs_read 单次上限）；`type` 取 `dir/file/link/other`；`mtime` 由 `Mon DD HH:MM`（当年，月份大于当前月视为去年）或 `Mon DD YYYY` 结合 `date +%z` 换算为 epoch；名称做 JSON 转义 |
@@ -107,7 +128,7 @@ OpenWrt 22.03 的 rpcd 对 `file` 插件做了两层白名单：ubus 方法层�
 | 安装 | 一段 heredoc 命令：写脚本 + ACL → `/etc/init.d/rpcd restart`；App「设置 → 路由助手」可复制命令并「重新检测」 |
 | 卸载 | 删除两个文件后重启 rpcd；App 会在下次刷新时探测到对象消失并回退旧通道 |
 
-兼容性：脚本只用 POSIX sh、awk、sed、tr、head、ls、df、mv、mkdir、rm 与 busybox 默认启用的 `hexdump`（**不使用**默认关闭的 base64 / xxd / od / stat），开头 `export LC_ALL=C` 固定日期格式与 awk 字节语义（`printf "%c"` 输出原始字节，含 NUL 与 ≥0x80）；x86 与 ARM 的 OpenWrt 22.03 / 21.02 均可运行。
+兼容性：脚本只用 POSIX sh、awk、sed、tr、head、ls、df、mv、mkdir、rm、cat 与 busybox 默认启用的 `hexdump`（**不使用**默认关闭的 base64 / xxd / od / stat），开头 `export LC_ALL=C` 固定日期格式与 awk 字节语义（`printf "%c"` 输出原始字节，含 NUL 与 ≥0x80）；x86 与 ARM 的 OpenWrt 22.03 / 21.02 均可运行。
 
 传输分块：ubus blobmsg 单条消息在 22.03 的构建上限为 1 MB，`uhttpd-mod-ubus` 对**请求体**有 64 KB 级别限制（新版本显式 `UH_UBUS_MAX_POST_SIZE = 65536`），响应则无此限制。因此写方向仍固定 24 KB 原始字节 → 十六进制 48 KB + JSON 外壳（1 MB 上传约 43 次往返）；读方向把上限放宽到 256 KB 原始字节 → 十六进制 512 KB，落在 1 MB 消息上限内（余量约一半），并按 4 路并发（rpcd 脚本调用是异步回调，不阻塞事件循环），1 MB 下载约 4 次请求。旧版助手只支持 64 KB 单块，App 通过 `fs_list` 的 `max_read` 自动降级，结果仍正确。
 
@@ -121,6 +142,7 @@ OpenWrt 22.03 的 rpcd 对 `file` 插件做了两层白名单：ubus 方法层�
 | 误操作断网 | 重启 / 停止 / 重启服务全部二次确认并说明影响 |
 | 文件误删 / 误改 | 删除前二次确认并说明目录将递归删除；助手拒绝操作根级目录与挂载点；重命名不覆盖同名文件；写入先落到 `.rp-upload` 再原子替换，避免半截文件 |
 | 路径注入 | 路径以 UTF-8 十六进制传入（`path_hex` 等），助手在 shell 中始终加引号使用；拒绝 `..` / `.` 路径段与相对路径；不支持含换行的文件名 |
+| 小组件泄露信息 | 共享存储只写速率、主机名、配置名与曲线，不写密码 / 会话 / 设备列表；断开连接即写入未连接快照 |
 | 大文件拖垮会话 | 单文件上限 64 MB；上传 24 KB/块（15 秒超时，可取消并清理临时文件）；下载 256 KB/块、4 路并发、每块 30 秒超时，响应大小受 ubus 1 MB 消息上限约束 |
 | 旁人翻手机 | 可选面容 ID，后台即锁定；生物识别失败不回退到密码 |
 | 网页会话残留 | WKWebView 使用 `nonPersistent()` 数据存储，关闭即清 Cookie |

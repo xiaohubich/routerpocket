@@ -108,8 +108,10 @@ actor UbusClient {
     // MARK: 业务调用
 
     /// 调用 ubus 对象方法。
-    /// - Parameter reloginOnDenied: 遇到“权限不足或认证失败”（错误 6）时，是否先静默重登再重试一次。
-    ///   会话过期时会自动恢复；已知可能被固件 ACL 合法拒绝的调用（`file` 插件）应传 false，避免无谓重登。
+    /// - Parameter reloginOnDenied: 遇到“会话失效 / 权限不足”时，是否先静默重登再重试一次。
+    ///   会话 5 分钟空闲后会过期：rpcd 返回 ubus 错误 6，而 uhttpd 在调用对象之前先校验会话，
+    ///   过期后直接返回 JSON-RPC 错误 -32002 “Access denied”。两种情况都可靠重登恢复。
+    ///   已知可能被固件 ACL 合法拒绝的调用（`file` 插件）应传 false，避免无谓重登。
     /// - Parameter timeout: 本次调用的超时秒数。默认 8 秒；`rc.list` 这类逐个 fork 脚本的慢接口可单独放宽。
     func call(_ object: String, _ method: String, _ params: [String: Any] = [:],
               reloginOnDenied: Bool = true, timeout: TimeInterval = 8) async throws -> Any {
@@ -118,11 +120,16 @@ actor UbusClient {
         }
         do {
             return try await rpc(sid: current, object: object, method: method, params: params, timeout: timeout)
-        } catch let error as UbusError where error.code == 6 && reloginOnDenied && password != nil {
+        } catch let error as UbusError where Self.isSessionOrAuthDenied(error) && reloginOnDenied && password != nil {
             try await performLogin()
             guard let renewed = sid else { throw error }
             return try await rpc(sid: renewed, object: object, method: method, params: params, timeout: timeout)
         }
+    }
+
+    /// 会话失效或权限不足：ubus 错误 6（rpcd 层）与 JSON-RPC -32002（uhttpd 层 Access denied）
+    private static func isSessionOrAuthDenied(_ error: UbusError) -> Bool {
+        error.code == 6 || error.code == -32002
     }
 
     // MARK: 底层 JSON-RPC

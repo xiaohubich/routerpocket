@@ -20,7 +20,12 @@ struct DashboardView: View {
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
                         cpuTile
                         memoryTile
-                        trafficTile
+                        NavigationLink {
+                            TrafficDetailView()
+                        } label: {
+                            trafficTile
+                        }
+                        .buttonStyle(.plain)
                         temperatureTile
                     }
 
@@ -243,6 +248,12 @@ struct DashboardView: View {
                     .stroke(Theme.amber, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
                     .frame(height: 20)
                     .padding(.top, 2)
+                HStack(spacing: 2) {
+                    Text("流量明细")
+                    Image(systemName: "chevron.right")
+                }
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Theme.amber)
             }
         }
     }

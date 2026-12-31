@@ -11,6 +11,8 @@
 | 概览 | CPU 使用率（/proc/stat 计数差分）、内存使用率、三分钟负载、CPU 温度、实时上下行流量 + 迷你曲线、运行时长、固件版本；含“释放缓存”“重启路由”快捷操作 | 路由助手 `stats` / `drop_caches`（回退 `file.read`）、`system info`、`luci-rpc getNetworkDevices` |
 | 设备 | 读取 DHCP 租约 + 主机表，展示主机名 / IP / MAC / 在线状态；**点任意设备可自定义备注名**（如“客厅电视”，按 MAC 本地保存），支持按备注 / 主机名 / IP / MAC 搜索 | `luci-rpc getDHCPLeases` / `getHostHints`（回退 `/tmp/dhcp.leases`） |
 | 服务 | 列出 `/etc/init.d` 服务及运行、自启状态，可启动 / 停止 / 重启 / 开关自启（带二次确认）；读取失败时在页面显示原因与重试 | 路由助手 `services`（回退 `rc.list`，25 秒超时）、`rc.init` |
+| 流量明细 | 从概览页「实时流量」卡片进入：顶部显示上下行实时速率 + 双线迷你曲线（每 2 秒采样）；**接口流量**（各网口 / 网桥 / 无线 / VPN 的实时速率、累计收发、速率与连接状态）；**设备流量排行**（按当前速率排序，显示每个设备的上下行速率、活跃连接数、累计流量）；**活跃连接**（协议、本机 → 远端、状态、连接字节数，可看总共多少条连接 / conntrack 上限） | 路由助手 `traffic_detail`（`/proc/net/dev`、`/proc/net/nf_conntrack`、`/proc/net/arp`，并自动打开 `nf_conntrack_acct`） |
+| 桌面小组件 | **实时网速**：桌面小 / 中号小组件与锁屏矩形小组件，显示下载 / 上传速率、下载迷你曲线、路由器名称与更新时间；App 在前台每 3 秒采样并写入 App Group 快照（约 8 秒刷新一次时间线）；App 不在前台时显示最近一次快照与时间 | WidgetKit（`RouterPocketWidget` 扩展）、App Group `group.com.routerpocket.app` |
 | 文件 | **类 NAS 文件管理**：存储位置标签（根目录 + 各挂载盘及剩余空间）、面包屑路径、按名称 / 大小 / 时间排序、隐藏文件开关、当前目录筛选；新建文件夹、重命名、删除（带确认）、**从“文件”App 上传**（多选、进度、可取消）、**下载 / 分享到本机**；文本文件可预览并**在线编辑保存**，图片可预览，视频 / 音频 / 压缩包 / 二进制显示信息并可下载分享；右上角地球图标打开内嵌 LuCI 网页（尝试自动登录，可进 ttyd 终端） | 路由助手 `fs_mounts` / `fs_list` / `fs_read` / `fs_write` / `fs_mkdir` / `fs_rename` / `fs_delete`、`luci` 网页 |
 | 设置 | 多路由器配置、HTTPS 与自签证书开关、路由助手状态与安装命令（含文件管理是否就绪）、面容 ID / 触控 ID 解锁、断开连接 | Keychain、LocalAuthentication |
 
@@ -29,6 +31,7 @@ OpenWrt 22.03（含 iStoreOS 22.03.7）的 `rpcd` 对 `file` 插件采用**路�
 | `drop_caches` | `sync` 后写入 `3 > /proc/sys/vm/drop_caches` |
 | `read` | 读取文本文件（≤128 KB，JSON 转义；供配置文件查看回退） |
 | `services` | 一次扫描 `/etc/init.d`、`/etc/rc.d` 与 procd 服务表，返回全部服务的运行 / 自启状态（原生 `rc.list` 会逐个脚本 fork，iStoreOS 上常超过 8 秒导致超时） |
+| `traffic_detail` | 一次读取 `/proc/net/dev`、`/proc/net/nf_conntrack`（最多返回 300 条，优先有流量的）、`/proc/net/arp`，返回各接口累计计数、活跃连接（含双向字节）与 IP→MAC；若 `nf_conntrack_acct` 关闭会打开它（只对新连接生效） |
 | `fs_mounts` | 解析 `df -kP`，返回根目录与各挂载盘（如 `sata1_4`）的容量 / 已用 / 可用 |
 | `fs_list` | 一次 `ls -lanA` 解析目录项：名称、类型（文件夹 / 文件 / 链接）、大小、修改时间；附带 `max_read` 告知 App 单次读取上限 |
 | `fs_read` | 按偏移分块读取（单次上限 384 KB，返回十六进制；App 每块 256 KB、最多 4 路并行），二进制安全，用于预览 / 下载 / 分享 |
@@ -66,7 +69,7 @@ ubus call system board | head -20
 cat > /usr/libexec/rpcd/routerpocket <<'RPEOF'
 #!/bin/sh
 # RouterPocket helper for rpcd:
-#   stats / drop_caches / read / services
+#   stats / drop_caches / read / services / traffic_detail
 #   fs_mounts / fs_list / fs_read / fs_write / fs_mkdir / fs_rename / fs_delete
 export LC_ALL=C
 
@@ -496,9 +499,83 @@ rp_fs_delete() {
     if rm -rf "$path" 2>/dev/null; then echo '{"ok":true}'; else echo '{"error":"delete failed"}'; fi
 }
 
+rp_traffic_detail() {
+    # 流量明细：/proc/net/dev 各接口累计计数 + /proc/net/nf_conntrack 活跃连接（最多返回 300 条，优先有流量的）
+    ifjson=""
+    ifsep=""
+    while read -r ifname rx rxp tx txp; do
+        [ -n "$ifname" ] || continue
+        case "$ifname" in *[!A-Za-z0-9_.-]*) continue ;; esac
+        up=$(cat "/sys/class/net/$ifname/operstate" 2>/dev/null)
+        [ -n "$up" ] || up="unknown"
+        speed=$(cat "/sys/class/net/$ifname/speed" 2>/dev/null)
+        case "$speed" in ''|*[!0-9]*) speed=0 ;; esac
+        wireless=false
+        if [ -d "/sys/class/net/$ifname/wireless" ] || [ -d "/sys/class/net/$ifname/phy80211" ]; then wireless=true; fi
+        ifjson="$ifjson$ifsep{\"name\":\"$ifname\",\"rx\":$rx,\"tx\":$tx,\"rx_packets\":$rxp,\"tx_packets\":$txp,\"up\":\"$up\",\"speed\":$speed,\"wireless\":$wireless}"
+        ifsep=","
+    done <<EOF
+$(LC_ALL=C awk 'NR > 2 { n=$1; sub(/:$/, "", n); if (n == "lo") next; printf "%s %s %s %s %s\n", n, $2, $3, $10, $11 }' /proc/net/dev 2>/dev/null)
+EOF
+    # 连接字节计数开关（只对之后新建的连接生效；内核不支持时忽略）
+    acct=false
+    acctfile=/proc/sys/net/netfilter/nf_conntrack_acct
+    if [ -r "$acctfile" ]; then
+        v=$(cat "$acctfile" 2>/dev/null)
+        if [ "$v" = "0" ]; then echo 1 > "$acctfile" 2>/dev/null; v=$(cat "$acctfile" 2>/dev/null); fi
+        [ "$v" = "1" ] && acct=true
+    fi
+    ccount=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null)
+    case "$ccount" in ''|*[!0-9]*) ccount=0 ;; esac
+    cmax=$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null)
+    case "$cmax" in ''|*[!0-9]*) cmax=0 ;; esac
+    ct="[]"
+    ctavail=false
+    if [ -r /proc/net/nf_conntrack ]; then
+        ctavail=true
+        ct=$(LC_ALL=C awk '
+        BEGIN { n = 0; na = 0; nz = 0; outn = 0; printf "[" }
+        {
+            proto = $3
+            state = ""
+            if ($6 !~ /=/) state = $6
+            ns = 0; nsp = 0; ndp = 0; npo = 0; nby = 0
+            s1 = ""; d1 = ""; sp1 = 0; dp1 = 0; p1 = 0; b1 = 0
+            p2 = 0; b2 = 0
+            for (i = 1; i <= NF; i++) {
+                t = $i
+                eq = index(t, "=")
+                if (eq == 0) continue
+                k = substr(t, 1, eq - 1)
+                v = substr(t, eq + 1)
+                if (k == "src") { ns++; if (ns == 1) s1 = v }
+                else if (k == "dst") { if (ns == 1) d1 = v; else if (ns == 2) { } }
+                else if (k == "sport") { nsp++; if (nsp == 1) sp1 = v + 0 }
+                else if (k == "dport") { ndp++; if (ndp == 1) dp1 = v + 0 }
+                else if (k == "packets") { npo++; if (npo == 1) p1 = v + 0; else if (npo == 2) p2 = v + 0 }
+                else if (k == "bytes") { nby++; if (nby == 1) b1 = v + 0; else if (nby == 2) b2 = v + 0 }
+            }
+            if (s1 == "" || d1 == "") next
+            if (proto !~ /^[A-Za-z0-9_]+$/) proto = "other"
+            if (state !~ /^[A-Za-z0-9_]+$/) state = ""
+            n++
+            out[n] = sprintf("{\"proto\":\"%s\",\"src\":\"%s\",\"dst\":\"%s\",\"sport\":%.0f,\"dport\":%.0f,\"state\":\"%s\",\"packets\":%.0f,\"bytes\":%.0f,\"rpackets\":%.0f,\"rbytes\":%.0f}", proto, s1, d1, sp1, dp1, state, p1, b1, p2, b2)
+            if (b1 + b2 > 0) active[++na] = n; else idle[++nz] = n
+        }
+        END {
+            for (i = 1; i <= na && outn < 300; i++) { printf "%s%s", (outn++ ? "," : ""), out[active[i]] }
+            for (i = 1; i <= nz && outn < 300; i++) { printf "%s%s", (outn++ ? "," : ""), out[idle[i]] }
+            printf "]"
+        }' /proc/net/nf_conntrack 2>/dev/null)
+    fi
+    [ -n "$ct" ] || ct="[]"
+    arp=$(LC_ALL=C awk 'NR > 1 && $3 != "0x0" && $4 != "00:00:00:00:00:00" { printf "%s{\"ip\":\"%s\",\"mac\":\"%s\",\"dev\":\"%s\"}", (n++ ? "," : ""), $1, $4, $6 }' /proc/net/arp 2>/dev/null)
+    printf '{"time":%s,"interfaces":[%s],"conntrack":{"available":%s,"acct":%s,"count":%s,"max":%s,"entries":%s},"arp":[%s]}\n' "$(date +%s)" "$ifjson" "$ctavail" "$acct" "$ccount" "$cmax" "$ct" "$arp"
+}
+
 case "$1" in
 list)
-    echo '{"stats":{},"drop_caches":{},"read":{"path":"String"},"services":{},"fs_mounts":{},"fs_list":{"path_hex":"String"},"fs_read":{"path_hex":"String","offset":0,"length":0},"fs_write":{"path_hex":"String","mode":"String","data":"String"},"fs_mkdir":{"path_hex":"String"},"fs_rename":{"from_hex":"String","to_hex":"String"},"fs_delete":{"path_hex":"String"}}'
+    echo '{"stats":{},"drop_caches":{},"read":{"path":"String"},"services":{},"traffic_detail":{},"fs_mounts":{},"fs_list":{"path_hex":"String"},"fs_read":{"path_hex":"String","offset":0,"length":0},"fs_write":{"path_hex":"String","mode":"String","data":"String"},"fs_mkdir":{"path_hex":"String"},"fs_rename":{"from_hex":"String","to_hex":"String"},"fs_delete":{"path_hex":"String"}}'
     ;;
 call)
     case "$2" in
@@ -506,6 +583,7 @@ call)
     drop_caches) rp_drop_caches ;;
     read) rp_read_file ;;
     services) rp_services ;;
+    traffic_detail) rp_traffic_detail ;;
     fs_mounts) rp_fs_mounts ;;
     fs_list) rp_fs_list ;;
     fs_read) rp_fs_read ;;
@@ -525,8 +603,8 @@ chmod 755 /usr/libexec/rpcd/routerpocket
 cat > /usr/share/rpcd/acl.d/routerpocket.json <<'JSONEOF'
 {
     "routerpocket": {
-        "description": "RouterPocket helper (stats, drop_caches, read, services, file manager)",
-        "read": { "ubus": { "routerpocket": [ "stats", "read", "services", "fs_mounts", "fs_list", "fs_read" ] } },
+        "description": "RouterPocket helper (stats, drop_caches, read, services, traffic detail, file manager)",
+        "read": { "ubus": { "routerpocket": [ "stats", "read", "services", "traffic_detail", "fs_mounts", "fs_list", "fs_read" ] } },
         "write": { "ubus": { "routerpocket": [ "drop_caches", "fs_write", "fs_mkdir", "fs_rename", "fs_delete" ] } }
     }
 }

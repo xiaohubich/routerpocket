@@ -606,6 +606,7 @@ enum FileVisual {
         .union(audioExts)
         .union(archiveExts)
         .union(pdfExts)
+        .union(["pptx", "ppt", "xlsx", "xls", "docx", "doc", "rtf", "epub", "mobi"])
         .union(["bin", "exe", "dll", "so", "o", "a", "db", "sqlite", "sqlite3", "class", "jar", "woff", "woff2", "ttf", "otf", "psd", "ai"])
 
     private static let sameYearFormatter: DateFormatter = {
