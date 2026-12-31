@@ -37,6 +37,8 @@ ubus call system board | head -20
 
 ### 2. 在 Windows 上编译出 IPA
 
+> **本次已构建完成**：产物在工作区 `dist/RouterPocket-unsigned.ipa`（v0.1.0，arm64，iOS 16.0+，无签名）。对应 GitHub Actions run 见私有仓库 `xiaohubich/routerpocket`（提交 `2765351`）。如需重新构建，按下面步骤即可。
+
 1. 把整个仓库推到你自己的 GitHub 私有仓库（`git init && git add . && git commit -m "init" && git push`）。
 2. 打开仓库的 **Actions → Build unsigned IPA → Run workflow**。
 3. 等待约 3～5 分钟，在对应运行记录的 **Artifacts** 里下载 `RouterPocket-unsigned-ipa`，解压得到 `RouterPocket-unsigned.ipa`。
