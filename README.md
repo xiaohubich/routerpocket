@@ -8,11 +8,28 @@
 
 | 页面 | 能力 | 依赖 |
 | --- | --- | --- |
-| 概览 | CPU 使用率（/proc/stat 采样）、内存使用率、三分钟负载、CPU 温度、实时上下行流量 + 迷你曲线、运行时长、固件版本 | `rpcd-mod-file`、`luci-rpc`（温度回退链） |
-| 设备 | 读取 DHCP 租约 + 主机表，展示主机名 / IP / MAC / 在线状态，支持搜索 | `/tmp/dhcp.leases`、`luci-rpc getHostHints` |
+| 概览 | CPU 使用率（/proc/stat 计数差分）、内存使用率、三分钟负载、CPU 温度、实时上下行流量 + 迷你曲线、运行时长、固件版本；含“释放缓存”“重启路由”快捷操作 | 路由助手 `stats` / `drop_caches`（回退 `file.read`）、`system info`、`luci-rpc getNetworkDevices` |
+| 设备 | 读取 DHCP 租约 + 主机表，展示主机名 / IP / MAC / 在线状态，支持搜索 | `luci-rpc getDHCPLeases` / `getHostHints`（回退 `/tmp/dhcp.leases`） |
 | 服务 | 列出 `/etc/init.d` 服务及运行、自启状态，可启动 / 停止 / 重启 / 开关自启（带二次确认） | `rc` ubus 对象 |
-| 终端 | 文件浏览器（默认 `/etc/config`），只读查看配置文件；右上角打开内嵌 LuCI 网页（尝试自动登录，可进 ttyd 终端） | `file` ubus 对象、`luci` 网页 |
-| 设置 | 多路由器配置、HTTPS 与自签证书开关、面容 ID / 触控 ID 解锁、断开连接 | Keychain、LocalAuthentication |
+| 终端 | 文件浏览器（默认 `/etc/config`），只读查看配置文件（权限不足时由路由助手 `read` 代读）；右上角打开内嵌 LuCI 网页（尝试自动登录，可进 ttyd 终端） | `file` ubus 对象、路由助手 `read`、`luci` 网页 |
+| 设置 | 多路由器配置、HTTPS 与自签证书开关、路由助手状态与安装命令、面容 ID / 触控 ID 解锁、断开连接 | Keychain、LocalAuthentication |
+
+## 为什么需要“路由助手”
+
+OpenWrt 22.03（含 iStoreOS 22.03.7）的 `rpcd` 对 `file` 插件采用**路径级 ACL 白名单**：
+
+- `file.read` 只允许读取 ACL 里列出的路径，`/proc/stat`、`/sys/class/thermal/*`、`/etc/config/*`、`/tmp/dhcp.leases` 默认都**不在**白名单 → 表现就是 **CPU 使用率一直是 0%**、温度读不到、配置文件打不开；
+- `file.exec` 只允许 ACL 里写死的命令（如 `/sbin/reboot`、`/bin/umount`），`/bin/sh -c "echo 3 > /proc/sys/vm/drop_caches"` 不在其中 → 表现就是点 **释放缓存 / 部分操作提示「权限不足或认证失败」（ubus 错误 6）**。
+
+`/ubus` 的 HTTP 入口会自动把会话 ID 注入参数，所以即使用 root 登录也绕不过这份白名单。解决办法是在路由器上安装一个几十行的 rpcd 小脚本（`/usr/libexec/rpcd/routerpocket`），它以 root 身份运行，只提供三个方法：
+
+| 方法 | 作用 |
+| --- | --- |
+| `stats` | 返回 `/proc/stat` 第一行计数 + thermal_zone / hwmon 温度读数（App 每 3 秒差分算 CPU%） |
+| `drop_caches` | `sync` 后写入 `3 > /proc/sys/vm/drop_caches` |
+| `read` | 读取文本文件（≤128 KB，JSON 转义；供配置文件查看回退） |
+
+脚本由 rpcd 作为普通插件加载（脚本类方法不走 `file` 的路径白名单），同时附带一个 ACL 声明文件便于审计。**安装一次即可，重启/升级保留**（升级固件若清空 `/usr/libexec` 需重装）。App 在「设置 → 路由助手」里提供复制命令和“重新检测”。
 
 ## 安全设计
 
@@ -35,9 +52,108 @@ ubus call system board | head -20
 
 缺包时 `opkg update && opkg install rpcd-mod-file rpcd-mod-rpcsys luci-rpc`。解决“Security”相关无权限时，确认用 `root` 登录且 `uci show rpcd` 中包含 `login` 段。
 
-### 2. 在 Windows 上编译出 IPA
+### 2. 安装路由助手（一次性，必须）
 
-> **本次已构建完成**：产物在工作区 `dist/RouterPocket-unsigned.ipa`（v0.1.0，arm64，iOS 16.0+，无签名）。对应 GitHub Actions run 见私有仓库 `xiaohubich/routerpocket`（提交 `2765351`）。如需重新构建，按下面步骤即可。
+在路由器的 SSH 或 LuCI「系统 → 终端」里完整粘贴执行下面这段命令（App 内「设置 → 路由助手 → 查看安装命令」也能一键复制）：
+
+```sh
+cat > /usr/libexec/rpcd/routerpocket <<'RPEOF'
+#!/bin/sh
+# RouterPocket helper for rpcd: stats / drop_caches / read
+
+rp_read_stats() {
+    cpu=""
+    while IFS= read -r line; do
+        case "$line" in
+        "cpu "*)
+            cpu=$(printf '%s\n' "$line" | awk '{n = (NF < 9 ? NF : 9); for (i = 2; i <= n; i++) printf "%s%s", $i, (i < n ? " " : "")}')
+            break
+            ;;
+        esac
+    done < /proc/stat
+    temps=""
+    for f in /sys/class/thermal/thermal_zone0/temp /sys/class/thermal/thermal_zone1/temp /sys/class/thermal/thermal_zone2/temp /sys/class/hwmon/hwmon0/temp1_input /sys/class/hwmon/hwmon1/temp1_input /sys/class/hwmon/hwmon2/temp1_input; do
+        [ -r "$f" ] || continue
+        v=$(tr -dc '0-9' < "$f" 2>/dev/null)
+        [ -n "$v" ] || continue
+        temps="${temps:+$temps,}$v"
+    done
+    printf '{"cpu":"%s","temps":[%s]}\n' "$cpu" "$temps"
+}
+
+rp_drop_caches() {
+    sync
+    if echo 3 > /proc/sys/vm/drop_caches 2>/dev/null; then
+        echo '{"ok":true}'
+    else
+        echo '{"error":"写入 /proc/sys/vm/drop_caches 失败"}'
+    fi
+}
+
+rp_read_file() {
+    args=$(cat)
+    path=$(printf '%s' "$args" | sed -n 's/.*"path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+    case "$path" in
+        /*) ;;
+        *) echo '{"error":"invalid path"}'; return 0 ;;
+    esac
+    [ -f "$path" ] || { echo '{"error":"not a regular file"}'; return 0; }
+    data=$(head -c 131072 "$path" 2>/dev/null | awk '
+        BEGIN { ORS = ""; BS = sprintf("%c", 92) }
+        {
+            n = length($0)
+            for (i = 1; i <= n; i++) {
+                c = substr($0, i, 1)
+                if (c == BS) printf "%s%s", BS, BS
+                else if (c == "\"") printf "%s\"", BS
+                else if (c == "\t") printf "%st", BS
+                else printf "%s", c
+            }
+            printf "%sn", BS
+        }')
+    printf '{"data":"%s"}\n' "$data"
+}
+
+case "$1" in
+list)
+    echo '{"stats":{},"drop_caches":{},"read":{"path":"String"}}'
+    ;;
+call)
+    case "$2" in
+    stats) rp_read_stats ;;
+    drop_caches) rp_drop_caches ;;
+    read) rp_read_file ;;
+    *) echo '{}' ;;
+    esac
+    ;;
+*)
+    echo '{}'
+    ;;
+esac
+RPEOF
+chmod 755 /usr/libexec/rpcd/routerpocket
+cat > /usr/share/rpcd/acl.d/routerpocket.json <<'JSONEOF'
+{
+    "routerpocket": {
+        "description": "RouterPocket helper (stats, drop_caches, read)",
+        "read": { "ubus": { "routerpocket": [ "stats", "read" ] } },
+        "write": { "ubus": { "routerpocket": [ "drop_caches" ] } }
+    }
+}
+JSONEOF
+/etc/init.d/rpcd restart
+echo "RouterPocket helper installed"
+```
+
+看到 `RouterPocket helper installed` 即完成；随后在 App「设置 → 路由助手」点「重新检测」，或在首页下拉刷新。验证命令：`ubus call routerpocket stats`、`ubus call routerpocket drop_caches`。
+
+卸载：删除 `/usr/libexec/rpcd/routerpocket` 与 `/usr/share/rpcd/acl.d/routerpocket.json` 后执行 `/etc/init.d/rpcd restart`。
+
+> 说明：App 同时保留了旧通道（直接 `file.read /proc/stat`、`file.exec /bin/sh`），对 ACL 放宽过的固件/旧版 OpenWrt 不装助手也能用；安装助手后自动优先走 `routerpocket.*`。
+
+### 3. 在 Windows 上编译出 IPA
+
+> **本次已构建完成**：产物在工作区 `dist/RouterPocket-unsigned.ipa`（也保留了一份 `dist/RouterPocket-unsigned-0.2.0.ipa`；v0.2.0 build 2，arm64，iOS 16.0+，无签名）。对应 GitHub Actions run `52970617943`（私有仓库 `xiaohubich/routerpocket`，提交 `251fc72`）。如需重新构建，按下面步骤即可。
 
 1. 把整个仓库推到你自己的 GitHub 私有仓库（`git init && git add . && git commit -m "init" && git push`）。
 2. 打开仓库的 **Actions → Build unsigned IPA → Run workflow**。
@@ -45,7 +161,7 @@ ubus call system board | head -20
 
 `.github/workflows/build-ipa.yml` 做的事情：安装 XcodeGen → 用 `RouterPocket/project.yml` 生成 `.xcodeproj` → `xcodebuild` 以 `CODE_SIGNING_ALLOWED=NO` 编出 arm64 `.app` → 打包成 `Payload/RouterPocket.app` 的 IPA。
 
-### 3. 安装到 iPhone（三选一）
+### 4. 安装到 iPhone（三选一）
 
 **A. TrollStore（你有持久化签名环境时最省事）**
 
@@ -61,12 +177,13 @@ ubus call system board | head -20
 
 把 IPA 拖进 Sideloadly，输入 Apple ID 和密码让工具自动签名，免费账号 7 天后需要在同一台电脑上重签。
 
-### 4. 首次配置
+### 5. 首次配置
 
 1. iPhone 连上家庭 Wi-Fi，或先打开 WireGuard / Tailscale 连回内网。
 2. 打开「路由口袋」→ 右上角 `+`，地址填 `192.168.100.1`（iStoreOS 默认）或你改过的 LAN IP，用户名 `root`，密码为路由器登录密码。
 3. 先点「测试连接」，提示 `连接成功，/ubus 登录正常` 再保存。
 4. 回到首页即可看到 CPU、内存、温度、流量；「终端」页右上角地球图标可进 LuCI 网页。
+5. 如果 CPU 卡片显示 `— / 需安装路由助手`，按第 2 步安装助手后在「设置 → 路由助手」点「重新检测」。
 
 ## 项目结构
 
@@ -77,7 +194,7 @@ RouterPocket/
 └─ Sources/
    ├─ App/                         # RouterPocketApp、AppStore
    ├─ Models/Models.swift          # 路由配置、快照、设备、服务、文件
-   ├─ Networking/                  # UbusClient（JSON-RPC + 自签证书）、KeychainStore
+   ├─ Networking/                  # UbusClient（JSON-RPC + 自签证书 + 自动重登）、KeychainStore、RouterHelper（助手安装命令）
    ├─ Design/                      # 主题色、卡片 / 进度条 / 迷你曲线组件
    └─ Features/                    # Root、Connect、Dashboard、Devices、Services、Console、Web、Settings
 .github/workflows/build-ipa.yml    # 免费 macOS runner 编译未签名 IPA
@@ -91,10 +208,13 @@ preview/ui-preview.html            # 五个界面的高保真样机（浏览器�
 | --- | --- |
 | 连接超时 / 找不到主机 | VPN 没连上，或地址 / 端口不对；iStoreOS 默认 `192.168.100.1:80` |
 | `HTTP 404` 或提示不是合法 JSON | `/ubus` 未启用：检查 `uhttpd-mod-ubus`、`/etc/config/rpcd` |
-| `权限不足或认证失败` | 密码错误；或 root 未设密码（先在路由器上 `passwd`） |
+| 登录时提示 `权限不足或认证失败` | 密码错误；或 root 未设密码（先在路由器上 `passwd`）；App 会在会话过期（后台超过 5 分钟、rpcd 重启）时自动重新登录 |
+| CPU 使用率一直 `0%` / 显示 `— 需安装路由助手` | 22.03 的 ACL 禁止读 `/proc/stat`：按第 2 步安装路由助手后点「重新检测」；旧固件不装助手时会退回 `file.read` 采样 |
+| 点「释放缓存」提示 `权限不足或认证失败` 或引导安装助手 | 22.03 的 `file.exec` 只允许白名单命令，`/bin/sh` 被拒（ubus 错误 6）：按第 2 步安装路由助手后即可直接释放 |
+| 温度显示 `—` | 平台没有 thermal_zone / hwmon 传感器（虚拟化或部分软路由），或尚未安装路由助手 |
+| 终端里打开配置文件提示需要安装助手 | `file.read` 被路径 ACL 限制，助手 `read` 方法会代读；安装后自动生效 |
 | 服务列表为空 | 固件限制 `rc` 对象：先用终端页看 `/etc/init.d`，后续可增加 `file exec` 读取 |
-| 温度显示 `—` | 该平台无 thermal_zone / hwmon，或 `file read` 权限受限 |
-| 流量不动 | `/proc/net/dev` 读取失败且 `luci-rpc` 无统计字段；换用 `file exec cat /proc/net/dev` 即可扩展 |
+| 流量不动 | `luci-rpc getNetworkDevices` 无统计字段且 `/proc/net/dev` 读取失败；安装路由助手后可改走助手读取 |
 | 网页版 LuCI 没有自动登录 | LuCI 登录 Cookie 名随版本变化，退化为在网页里手输一次 |
 
 ## 后续可加
