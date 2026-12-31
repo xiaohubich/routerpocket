@@ -543,8 +543,10 @@ echo "RouterPocket helper installed"
 
 ### 3. 在 Windows 上编译出 IPA
 
-> **本次已构建完成**：产物在工作区 `dist/RouterPocket-unsigned.ipa`（另存 `dist/RouterPocket-unsigned-0.4.0.ipa`；v0.4.0 build 4，arm64，iOS 16.0+，无签名）。对应 GitHub Actions run `52975878078`（私有仓库 `xiaohubich/routerpocket`，提交 `84f5a9b`）。如需重新构建，按下面步骤即可。
+> **本次已构建完成**：产物在工作区 `dist/RouterPocket-unsigned.ipa`（另存 `dist/RouterPocket-unsigned-0.5.0.ipa`；v0.5.0 build 5，arm64，iOS 16.0+，无签名）。对应 GitHub Actions run `52979096736`（私有仓库 `xiaohubich/routerpocket`，提交 `f0a72e5`）。如需重新构建，按下面步骤即可。
 
+> **从 v0.4.0 升级（速度与分享修复）**：v0.5.0 把文件读取从“每块 24 KB 串行”改为“256 KB、最多 4 路并行”，并把助手 `fs_read` 单块上限从 64 KB 提到 384 KB；同时修复了点击“分享 / 保存到本机”出现空白页的问题。**请重新执行第 2 节的安装命令覆盖一次助手**（App 会通过 `fs_list` 的 `max_read` 自动兼容旧 0.4.0 助手，但不重装只能按 64 KB 慢速读取）；设备备注名等本机数据升级后保留。
+>
 > **从 v0.3.0 升级**：文件管理依赖路由助手新增的 `fs_mounts / fs_list / fs_read / fs_write / fs_mkdir / fs_rename / fs_delete`，旧版助手没有这些方法，请重新执行第 2 节的安装命令覆盖一次（`/etc/init.d/rpcd restart` 会自动重启）；设备备注名等本机数据升级后保留。
 
 1. 把整个仓库推到你自己的 GitHub 私有仓库（`git init && git add . && git commit -m "init" && git push`）。
