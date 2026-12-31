@@ -621,7 +621,12 @@ echo "RouterPocket helper installed"
 
 ### 3. 在 Windows 上编译出 IPA
 
-> **本次已构建完成**：产物在工作区 `dist/RouterPocket-unsigned.ipa`（另存 `dist/RouterPocket-unsigned-0.6.0.ipa`；v0.6.0 build 6，arm64，iOS 16.0+，无签名，内含 `PlugIns/RouterPocketWidget.appex`）。对应 GitHub Actions run `52985473918`（仓库 `xiaohubich/routerpocket`，提交 `6e04f08`）。如需重新构建，按下面步骤即可。
+> **本次已构建完成**：产物在工作区 `dist/RouterPocket-unsigned.ipa`（另存 `dist/RouterPocket-unsigned-0.7.0.ipa`；v0.7.0 build 7，arm64，iOS 17.0+，无签名，内含 `PlugIns/RouterPocketWidget.appex` 及 AppIntents 元数据）。对应 GitHub Actions run `52991644349`（仓库 `xiaohubich/routerpocket`，提交 `8406630`，第 2 次尝试成功）。如需重新构建，按下面步骤即可。
+
+> **从 v0.6.0 升级（修复小组件不显示网速）**：
+> 1. **原因**：免费 Apple ID 自签（Sideloadly / AltStore / SideStore 等）会被 Apple 剥离 App Group 权限（付费开发者账号才有），主 App 写入的共享快照小组件读不到，所以一直显示“打开 App 连接 / 未连接路由器”。
+> 2. **修复**：小组件改为双通道——App Group 可用时仍直接读 App 快照；不可用时改用「直连路由器」模式。升级后打开「设置 → 桌面小组件」，点「**复制小组件配置码**」，然后长按桌面小组件 → **编辑小组件** → 把配置码粘贴到「配置码」并完成，几秒后即显示实时速率（首次会隔 1.2 秒连采两次算出速率）。锁屏矩形组件同样编辑粘贴即可；若旧组件仍不出现编辑项，删除后重新添加一次。
+> 3. **说明**：配置码包含路由器地址与账号密码（仅 base64 编码，不是加密），只保存在小组件的本机存储里，请勿发给他人；小组件会自己登录 `/ubus` 读取 `luci-rpc getNetworkDevices`，不依赖路由助手。部署目标随 AppIntents 升至 **iOS 17.0**。
 
 > **从 v0.5.0 升级（流量明细 + 桌面网速小组件）**：
 > 1. **务必重新执行第 2 节安装命令覆盖助手**：流量明细依赖新增的 `traffic_detail` 方法；旧助手（0.5.0 及更早）打开流量明细会提示“需要新版路由助手”。
