@@ -474,8 +474,8 @@ enum RouterHelper {
             ifjson="$ifjson$ifsep{\"name\":\"$ifname\",\"rx\":$rx,\"tx\":$tx,\"rx_packets\":$rxp,\"tx_packets\":$txp,\"up\":\"$up\",\"speed\":$speed,\"wireless\":$wireless}"
             ifsep=","
         done <<EOF
-$(LC_ALL=C awk 'NR > 2 { n=$1; sub(/:$/, "", n); if (n == "lo") next; printf "%s %s %s %s %s\n", n, $2, $3, $10, $11 }' /proc/net/dev 2>/dev/null)
-EOF
+    $(LC_ALL=C awk 'NR > 2 { n=$1; sub(/:$/, "", n); if (n == "lo") next; printf "%s %s %s %s %s\n", n, $2, $3, $10, $11 }' /proc/net/dev 2>/dev/null)
+    EOF
         # 连接字节计数开关（只对之后新建的连接生效；内核不支持时忽略）
         acct=false
         acctfile=/proc/sys/net/netfilter/nf_conntrack_acct
