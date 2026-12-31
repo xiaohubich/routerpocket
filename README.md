@@ -11,8 +11,8 @@
 | 概览 | CPU 使用率（/proc/stat 计数差分）、内存使用率、三分钟负载、CPU 温度、实时上下行流量 + 迷你曲线、运行时长、固件版本；含“释放缓存”“重启路由”快捷操作 | 路由助手 `stats` / `drop_caches`（回退 `file.read`）、`system info`、`luci-rpc getNetworkDevices` |
 | 设备 | 读取 DHCP 租约 + 主机表，展示主机名 / IP / MAC / 在线状态；**点任意设备可自定义备注名**（如“客厅电视”，按 MAC 本地保存），支持按备注 / 主机名 / IP / MAC 搜索 | `luci-rpc getDHCPLeases` / `getHostHints`（回退 `/tmp/dhcp.leases`） |
 | 服务 | 列出 `/etc/init.d` 服务及运行、自启状态，可启动 / 停止 / 重启 / 开关自启（带二次确认）；读取失败时在页面显示原因与重试 | 路由助手 `services`（回退 `rc.list`，25 秒超时）、`rc.init` |
-| 终端 | 文件浏览器（默认 `/etc/config`），只读查看配置文件（权限不足时由路由助手 `read` 代读）；右上角打开内嵌 LuCI 网页（尝试自动登录，可进 ttyd 终端） | `file` ubus 对象、路由助手 `read`、`luci` 网页 |
-| 设置 | 多路由器配置、HTTPS 与自签证书开关、路由助手状态与安装命令、面容 ID / 触控 ID 解锁、断开连接 | Keychain、LocalAuthentication |
+| 文件 | **类 NAS 文件管理**：存储位置标签（根目录 + 各挂载盘及剩余空间）、面包屑路径、按名称 / 大小 / 时间排序、隐藏文件开关、当前目录筛选；新建文件夹、重命名、删除（带确认）、**从“文件”App 上传**（多选、进度、可取消）、**下载 / 分享到本机**；文本文件可预览并**在线编辑保存**，图片可预览，视频 / 音频 / 压缩包 / 二进制显示信息并可下载分享；右上角地球图标打开内嵌 LuCI 网页（尝试自动登录，可进 ttyd 终端） | 路由助手 `fs_mounts` / `fs_list` / `fs_read` / `fs_write` / `fs_mkdir` / `fs_rename` / `fs_delete`、`luci` 网页 |
+| 设置 | 多路由器配置、HTTPS 与自签证书开关、路由助手状态与安装命令（含文件管理是否就绪）、面容 ID / 触控 ID 解锁、断开连接 | Keychain、LocalAuthentication |
 
 ## 为什么需要“路由助手”
 
@@ -21,7 +21,7 @@ OpenWrt 22.03（含 iStoreOS 22.03.7）的 `rpcd` 对 `file` 插件采用**路�
 - `file.read` 只允许读取 ACL 里列出的路径，`/proc/stat`、`/sys/class/thermal/*`、`/etc/config/*`、`/tmp/dhcp.leases` 默认都**不在**白名单 → 表现就是 **CPU 使用率一直是 0%**、温度读不到、配置文件打不开；
 - `file.exec` 只允许 ACL 里写死的命令（如 `/sbin/reboot`、`/bin/umount`），`/bin/sh -c "echo 3 > /proc/sys/vm/drop_caches"` 不在其中 → 表现就是点 **释放缓存 / 部分操作提示「权限不足或认证失败」（ubus 错误 6）**。
 
-`/ubus` 的 HTTP 入口会自动把会话 ID 注入参数，所以即使用 root 登录也绕不过这份白名单。解决办法是在路由器上安装一个几十行的 rpcd 小脚本（`/usr/libexec/rpcd/routerpocket`），它以 root 身份运行，只提供四个方法：
+`/ubus` 的 HTTP 入口会自动把会话 ID 注入参数，所以即使用 root 登录也绕不过这份白名单。解决办法是在路由器上安装一个 rpcd 脚本（`/usr/libexec/rpcd/routerpocket`），它以 root 身份运行，提供下列方法：
 
 | 方法 | 作用 |
 | --- | --- |
@@ -29,8 +29,13 @@ OpenWrt 22.03（含 iStoreOS 22.03.7）的 `rpcd` 对 `file` 插件采用**路�
 | `drop_caches` | `sync` 后写入 `3 > /proc/sys/vm/drop_caches` |
 | `read` | 读取文本文件（≤128 KB，JSON 转义；供配置文件查看回退） |
 | `services` | 一次扫描 `/etc/init.d`、`/etc/rc.d` 与 procd 服务表，返回全部服务的运行 / 自启状态（原生 `rc.list` 会逐个脚本 fork，iStoreOS 上常超过 8 秒导致超时） |
+| `fs_mounts` | 解析 `df -kP`，返回根目录与各挂载盘（如 `sata1_4`）的容量 / 已用 / 可用 |
+| `fs_list` | 一次 `ls -lanA` 解析目录项：名称、类型（文件夹 / 文件 / 链接）、大小、修改时间 |
+| `fs_read` | 按偏移分块读取（App 每块 24 KB，返回十六进制），二进制安全，用于预览 / 下载 / 分享 |
+| `fs_write` | 分块写入到 `<path>.rp-upload`，全部成功后原子替换目标文件；`abort` 可清理残留 |
+| `fs_mkdir` / `fs_rename` / `fs_delete` | 新建文件夹、重命名、递归删除；拒绝操作根级系统目录、挂载点与含 `..` 的路径 |
 
-脚本由 rpcd 作为普通插件加载（脚本类方法不走 `file` 的路径白名单），同时附带一个 ACL 声明文件便于审计。**安装一次即可，重启/升级保留**（升级固件若清空 `/usr/libexec` 需重装）。App 在「设置 → 路由助手」里提供复制命令和“重新检测”。
+脚本由 rpcd 作为普通插件加载（脚本类方法不走 `file` 的路径白名单），同时附带一个 ACL 声明文件便于审计。**安装一次即可，重启/升级保留**（升级固件若清空 `/usr/libexec` 需重装）。App 在「设置 → 路由助手」里提供复制命令和“重新检测”。**文件管理需要 v0.4.0 起的新版助手**（带 `fs_*` 方法）；从旧版升级时重新复制执行一次安装命令即可，脚本会整体覆盖旧文件并重启 rpcd。
 
 ## 安全设计
 
@@ -60,7 +65,59 @@ ubus call system board | head -20
 ```sh
 cat > /usr/libexec/rpcd/routerpocket <<'RPEOF'
 #!/bin/sh
-# RouterPocket helper for rpcd: stats / drop_caches / read / services
+# RouterPocket helper for rpcd:
+#   stats / drop_caches / read / services
+#   fs_mounts / fs_list / fs_read / fs_write / fs_mkdir / fs_rename / fs_delete
+export LC_ALL=C
+
+rp_param() {
+    printf '%s' "$args" | sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
+}
+
+rp_num() {
+    printf '%s' "$args" | sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1
+}
+
+rp_hex_data() {
+    printf '%s' "$args" | sed -n 's/.*"data"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]*\)".*/\1/p' | head -n 1
+}
+
+# 路径一律以十六进制 UTF-8 传输（参数名 <name>_hex），避免 JSON 转义与 Shell 引号问题
+rp_path_param() {
+    h=$(printf '%s' "$args" | sed -n 's/.*"'"$1"'_hex"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]*\)".*/\1/p' | head -n 1)
+    [ -n "$h" ] || return 0
+    printf '%s' "$h" | rp_hex_decode
+}
+
+rp_hex_decode() {
+    LC_ALL=C awk 'BEGIN { h = "0123456789ABCDEF" }
+    {
+        s = toupper($0)
+        n = length(s)
+        for (i = 1; i + 1 <= n; i += 2) {
+            a = index(h, substr(s, i, 1)) - 1
+            b = index(h, substr(s, i + 1, 1)) - 1
+            if (a < 0 || b < 0) continue
+            printf "%c", a * 16 + b
+        }
+    }'
+}
+
+rp_valid_path() {
+    case "$1" in
+    /*) ;;
+    *) return 1 ;;
+    esac
+    case "$1" in
+    *"/../"*|*"/.."|*"/./"*|*"/.") return 1 ;;
+    esac
+    [ "$1" != "/" ] || return 1
+    return 0
+}
+
+rp_is_mountpoint() {
+    LC_ALL=C awk -v p="$1" '$2 == p { f = 1 } END { exit(f ? 0 : 1) }' /proc/mounts 2>/dev/null
+}
 
 rp_read_stats() {
     cpu=""
@@ -93,7 +150,7 @@ rp_drop_caches() {
 
 rp_read_file() {
     args=$(cat)
-    path=$(printf '%s' "$args" | sed -n 's/.*"path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+    path=$(rp_param path)
     case "$path" in
         /*) ;;
         *) echo '{"error":"invalid path"}'; return 0 ;;
@@ -210,9 +267,236 @@ rp_services() {
     }'
 }
 
+rp_fs_mounts() {
+    out=$(LC_ALL=C df -kP 2>/dev/null)
+    if [ -z "$out" ]; then
+        out=$(LC_ALL=C df -k 2>/dev/null)
+    fi
+    printf '%s\n' "$out" | LC_ALL=C awk '
+    BEGIN { first = 1; n = 0; printf "{\"mounts\":[" }
+    {
+        if (first) { first = 0; next }
+        if (NF < 6) next
+        fs = $1
+        total = $2 + 0
+        used = $3 + 0
+        avail = $4 + 0
+        mnt = $6
+        if (fs ~ /^(tmpfs|devtmpfs|proc|sysfs|cgroup|cgroup2|none|mqueue|debugfs|tracefs|securityfs|pstore|bpf|hugetlbfs|configfs|fusectl|devpts|ramfs|rootfs)$/) next
+        if (mnt ~ /^\/(proc|sys|dev|tmp|rom)(\/|$)/) next
+        if (total <= 0) next
+        if (seen[mnt]++) next
+        gsub(/\\/, "\\\\", fs); gsub(/"/, "\\\"", fs)
+        gsub(/\\/, "\\\\", mnt); gsub(/"/, "\\\"", mnt)
+        printf "%s{\"fs\":\"%s\",\"mount\":\"%s\",\"total\":%.0f,\"used\":%.0f,\"avail\":%.0f}", (n++ ? "," : ""), fs, mnt, total * 1024, used * 1024, avail * 1024
+    }
+    END { printf "]}\n" }'
+}
+
+rp_fs_list() {
+    args=$(cat)
+    path=$(rp_path_param path)
+    case "$path" in
+        /*) ;;
+        *) echo '{"error":"invalid path"}'; return 0 ;;
+    esac
+    if [ ! -d "$path" ]; then
+        if [ -e "$path" ]; then echo '{"error":"not a directory"}'; else echo '{"error":"not found"}'; fi
+        return 0
+    fi
+    tz=$(date +%z)
+    cury=$(date +%Y)
+    curm=$(date +%m)
+    LC_ALL=C ls -lanA "$path" 2>/dev/null | LC_ALL=C awk -v tz="$tz" -v cury="$cury" -v curm="$curm" '
+    BEGIN {
+        mons = "JanFebMarAprMayJunJulAugSepOctNovDec"
+        sign = (substr(tz, 1, 1) == "-") ? -1 : 1
+        tzoff = sign * ((substr(tz, 2, 2) + 0) * 3600 + (substr(tz, 4, 2) + 0) * 60)
+        first = 1
+        printf "{\"entries\":["
+    }
+    {
+        line = $0
+        if (match(line, /^[^ ]+ +[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+ +[A-Za-z]+ +[0-9]+ +[0-9][0-9:]* +/)) {
+            pre = substr(line, 1, RLENGTH)
+            name = substr(line, RLENGTH + 1)
+            gsub(/  +/, " ", pre); sub(/^ +/, "", pre); sub(/ +$/, "", pre)
+            nf = split(pre, a, " ")
+            size = a[5] + 0
+            mon = a[6]; day = a[7] + 0; tim = a[8]
+        } else if (match(line, /^[^ ]+ +[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+, +[0-9]+ +[A-Za-z]+ +[0-9]+ +[0-9][0-9:]* +/)) {
+            pre = substr(line, 1, RLENGTH)
+            name = substr(line, RLENGTH + 1)
+            gsub(/  +/, " ", pre); sub(/^ +/, "", pre); sub(/ +$/, "", pre)
+            nf = split(pre, a, " ")
+            size = 0
+            mon = a[7]; day = a[8] + 0; tim = a[9]
+        } else {
+            next
+        }
+        perm = substr(a[1], 1, 1)
+        type = "other"
+        if (perm == "d") type = "dir"
+        else if (perm == "-") type = "file"
+        else if (perm == "l") type = "link"
+        target = ""
+        if (type == "link") {
+            ti = index(name, " -> ")
+            if (ti > 0) { target = substr(name, ti + 4); name = substr(name, 1, ti - 1) }
+        }
+        if (name == "" || name == "." || name == "..") next
+        mi = (index(mons, mon) + 2) / 3
+        mtime = 0
+        if (mi >= 1 && mi <= 12 && mi == int(mi)) {
+            if (index(tim, ":") > 0) {
+                yr = cury + 0
+                if (mi > curm + 0) yr--
+                split(tim, hm, ":")
+                hh = hm[1] + 0; mm = hm[2] + 0
+            } else {
+                yr = tim + 0
+                hh = 0; mm = 0
+            }
+            if (yr > 1970) mtime = days_from_civil(yr, mi, day) * 86400 + hh * 3600 + mm * 60 - tzoff
+        }
+        name = esc(name)
+        printf "%s{\"name\":\"%s\",\"type\":\"%s\",\"size\":%.0f,\"mtime\":%.0f", (first ? "" : ","), name, type, size, mtime
+        if (target != "") printf ",\"target\":\"%s\"", esc(target)
+        printf "}"
+        first = 0
+    }
+    END { printf "]}\n" }
+    function esc(s,   out, i, n, c, BS) {
+        BS = sprintf("%c", 92)
+        out = ""
+        n = length(s)
+        for (i = 1; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (c == BS) out = out BS BS
+            else if (c == "\"") out = out BS "\""
+            else if (c == "\t") out = out BS "t"
+            else out = out c
+        }
+        return out
+    }
+    function days_from_civil(y, m, d,   era, yoe, doy, doe) {
+        if (m <= 2) { y -= 1; m += 12 }
+        era = int(y / 400)
+        yoe = y - era * 400
+        doy = int((153 * (m - 3) + 2) / 5) + d - 1
+        doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+        return era * 146097 + doe - 719468
+    }'
+}
+
+rp_fs_read() {
+    args=$(cat)
+    path=$(rp_path_param path)
+    off=$(rp_num offset)
+    len=$(rp_num length)
+    case "$path" in
+        /*) ;;
+        *) echo '{"error":"invalid path"}'; return 0 ;;
+    esac
+    [ -n "$off" ] || off=0
+    [ -n "$len" ] || len=24576
+    [ "$len" -gt 65536 ] && len=65536
+    [ "$len" -lt 1 ] && len=1
+    if [ -d "$path" ]; then echo '{"error":"is a directory"}'; return 0; fi
+    [ -f "$path" ] || { echo '{"error":"not found"}'; return 0; }
+    if ! command -v hexdump >/dev/null 2>&1; then echo '{"error":"hexdump missing"}'; return 0; fi
+    hex=$(hexdump -v -s "$off" -n "$len" -e '1/1 "%02x"' "$path" 2>/dev/null | tr -d ' \t\r\n')
+    printf '{"hex":"%s","length":%s}\n' "$hex" "$(( ${#hex} / 2 ))"
+}
+
+rp_fs_write() {
+    args=$(cat)
+    path=$(rp_path_param path)
+    mode=$(rp_param mode)
+    rp_valid_path "$path" || { echo '{"error":"invalid path"}'; return 0; }
+    if [ -d "$path" ]; then echo '{"error":"is a directory"}'; return 0; fi
+    tmp="$path.rp-upload"
+    case "$mode" in
+    start)
+        hex=$(rp_hex_data)
+        dir=${path%/*}
+        [ -n "$dir" ] || dir=/
+        if [ ! -d "$dir" ]; then echo '{"error":"parent not found"}'; return 0; fi
+        if printf '%s' "$hex" | rp_hex_decode > "$tmp" 2>/dev/null; then
+            echo '{"ok":true}'
+        else
+            rm -f "$tmp"
+            echo '{"error":"write failed"}'
+        fi
+        ;;
+    append)
+        hex=$(rp_hex_data)
+        if [ ! -f "$tmp" ]; then echo '{"error":"upload not started"}'; return 0; fi
+        if printf '%s' "$hex" | rp_hex_decode >> "$tmp" 2>/dev/null; then
+            echo '{"ok":true}'
+        else
+            echo '{"error":"write failed"}'
+        fi
+        ;;
+    finish)
+        if [ ! -f "$tmp" ]; then echo '{"error":"upload not started"}'; return 0; fi
+        if mv -f "$tmp" "$path" 2>/dev/null; then
+            echo '{"ok":true}'
+        else
+            rm -f "$tmp"
+            echo '{"error":"write failed"}'
+        fi
+        ;;
+    abort)
+        rm -f "$tmp"
+        echo '{"ok":true}'
+        ;;
+    *)
+        echo '{"error":"invalid mode"}'
+        ;;
+    esac
+}
+
+rp_fs_mkdir() {
+    args=$(cat)
+    path=$(rp_path_param path)
+    rp_valid_path "$path" || { echo '{"error":"invalid path"}'; return 0; }
+    if [ -e "$path" ]; then echo '{"error":"already exists"}'; return 0; fi
+    if mkdir "$path" 2>/dev/null; then echo '{"ok":true}'; else echo '{"error":"mkdir failed"}'; fi
+}
+
+rp_fs_rename() {
+    args=$(cat)
+    from=$(rp_path_param from)
+    to=$(rp_path_param to)
+    rp_valid_path "$from" || { echo '{"error":"invalid path"}'; return 0; }
+    rp_valid_path "$to" || { echo '{"error":"invalid path"}'; return 0; }
+    [ -e "$from" ] || [ -L "$from" ] || { echo '{"error":"not found"}'; return 0; }
+    case "$from" in
+        /*/*) ;;
+        *) echo '{"error":"protected"}'; return 0 ;;
+    esac
+    if rp_is_mountpoint "$from"; then echo '{"error":"mount point"}'; return 0; fi
+    if [ -e "$to" ] || [ -L "$to" ]; then echo '{"error":"already exists"}'; return 0; fi
+    if mv "$from" "$to" 2>/dev/null; then echo '{"ok":true}'; else echo '{"error":"rename failed"}'; fi
+}
+
+rp_fs_delete() {
+    args=$(cat)
+    path=$(rp_path_param path)
+    rp_valid_path "$path" || { echo '{"error":"invalid path"}'; return 0; }
+    case "$path" in
+        /*/*) ;;
+        *) echo '{"error":"protected"}'; return 0 ;;
+    esac
+    if rp_is_mountpoint "$path"; then echo '{"error":"mount point"}'; return 0; fi
+    [ -e "$path" ] || [ -L "$path" ] || { echo '{"error":"not found"}'; return 0; }
+    if rm -rf "$path" 2>/dev/null; then echo '{"ok":true}'; else echo '{"error":"delete failed"}'; fi
+}
+
 case "$1" in
 list)
-    echo '{"stats":{},"drop_caches":{},"read":{"path":"String"},"services":{}}'
+    echo '{"stats":{},"drop_caches":{},"read":{"path":"String"},"services":{},"fs_mounts":{},"fs_list":{"path_hex":"String"},"fs_read":{"path_hex":"String","offset":0,"length":0},"fs_write":{"path_hex":"String","mode":"String","data":"String"},"fs_mkdir":{"path_hex":"String"},"fs_rename":{"from_hex":"String","to_hex":"String"},"fs_delete":{"path_hex":"String"}}'
     ;;
 call)
     case "$2" in
@@ -220,6 +504,13 @@ call)
     drop_caches) rp_drop_caches ;;
     read) rp_read_file ;;
     services) rp_services ;;
+    fs_mounts) rp_fs_mounts ;;
+    fs_list) rp_fs_list ;;
+    fs_read) rp_fs_read ;;
+    fs_write) rp_fs_write ;;
+    fs_mkdir) rp_fs_mkdir ;;
+    fs_rename) rp_fs_rename ;;
+    fs_delete) rp_fs_delete ;;
     *) echo '{}' ;;
     esac
     ;;
@@ -232,9 +523,9 @@ chmod 755 /usr/libexec/rpcd/routerpocket
 cat > /usr/share/rpcd/acl.d/routerpocket.json <<'JSONEOF'
 {
     "routerpocket": {
-        "description": "RouterPocket helper (stats, drop_caches, read, services)",
-        "read": { "ubus": { "routerpocket": [ "stats", "read", "services" ] } },
-        "write": { "ubus": { "routerpocket": [ "drop_caches" ] } }
+        "description": "RouterPocket helper (stats, drop_caches, read, services, file manager)",
+        "read": { "ubus": { "routerpocket": [ "stats", "read", "services", "fs_mounts", "fs_list", "fs_read" ] } },
+        "write": { "ubus": { "routerpocket": [ "drop_caches", "fs_write", "fs_mkdir", "fs_rename", "fs_delete" ] } }
     }
 }
 JSONEOF
@@ -242,7 +533,7 @@ JSONEOF
 echo "RouterPocket helper installed"
 ```
 
-看到 `RouterPocket helper installed` 即完成；随后在 App「设置 → 路由助手」点「重新检测」，或在首页下拉刷新。验证命令：`ubus call routerpocket stats`、`ubus call routerpocket drop_caches`、`ubus call routerpocket services`。
+看到 `RouterPocket helper installed` 即完成；随后在 App「设置 → 路由助手」点「重新检测」，或在首页下拉刷新。验证命令：`ubus call routerpocket stats`、`ubus call routerpocket drop_caches`、`ubus call routerpocket services`、`ubus call routerpocket fs_mounts`、`ubus call routerpocket fs_list '{"path_hex":"2f"}'`（`2f` 即 `/`）。
 
 卸载：删除 `/usr/libexec/rpcd/routerpocket` 与 `/usr/share/rpcd/acl.d/routerpocket.json` 后执行 `/etc/init.d/rpcd restart`。
 
@@ -281,7 +572,7 @@ echo "RouterPocket helper installed"
 1. iPhone 连上家庭 Wi-Fi，或先打开 WireGuard / Tailscale 连回内网。
 2. 打开「路由口袋」→ 右上角 `+`，地址填 `192.168.100.1`（iStoreOS 默认）或你改过的 LAN IP，用户名 `root`，密码为路由器登录密码。
 3. 先点「测试连接」，提示 `连接成功，/ubus 登录正常` 再保存。
-4. 回到首页即可看到 CPU、内存、温度、流量；「终端」页右上角地球图标可进 LuCI 网页。
+4. 回到首页即可看到 CPU、内存、温度、流量；「文件」页可浏览路由器存储、上传 / 下载和编辑文本；该页右上角地球图标可进 LuCI 网页。
 5. 如果 CPU 卡片显示 `— / 需安装路由助手`，按第 2 步安装助手后在「设置 → 路由助手」点「重新检测」。
 
 ## 项目结构
@@ -292,10 +583,10 @@ RouterPocket/
 ├─ Info.plist                      # 入口、中文名、ATS 等
 └─ Sources/
    ├─ App/                         # RouterPocketApp、AppStore
-   ├─ Models/Models.swift          # 路由配置、快照、设备、服务、文件
+   ├─ Models/Models.swift          # 路由配置、快照、设备、服务、挂载点、远程文件条目
    ├─ Networking/                  # UbusClient（JSON-RPC + 自签证书 + 自动重登）、KeychainStore、RouterHelper（助手安装命令）
    ├─ Design/                      # 主题色、卡片 / 进度条 / 迷你曲线组件
-   └─ Features/                    # Root、Connect、Dashboard、Devices、Services、Console、Web、Settings
+   └─ Features/                    # Root、Connect、Dashboard、Devices、Services、Files（文件管理 + 预览 / 编辑）、Web、Settings
 .github/workflows/build-ipa.yml    # 免费 macOS runner 编译未签名 IPA
 docs/DESIGN.md                     # 架构、接口映射、数据流、限制
 preview/ui-preview.html            # 五个界面的高保真样机（浏览器打开即可看）
@@ -311,15 +602,20 @@ preview/ui-preview.html            # 五个界面的高保真样机（浏览器�
 | CPU 使用率一直 `0%` / 显示 `— 需安装路由助手` | 22.03 的 ACL 禁止读 `/proc/stat`：按第 2 步安装路由助手后点「重新检测」；旧固件不装助手时会退回 `file.read` 采样 |
 | 点「释放缓存」提示 `权限不足或认证失败` 或引导安装助手 | 22.03 的 `file.exec` 只允许白名单命令，`/bin/sh` 被拒（ubus 错误 6）：按第 2 步安装路由助手后即可直接释放 |
 | 温度显示 `—` | 平台没有 thermal_zone / hwmon 传感器（虚拟化或部分软路由），或尚未安装路由助手 |
-| 终端里打开配置文件提示需要安装助手 | `file.read` 被路径 ACL 限制，助手 `read` 方法会代读；安装后自动生效 |
+| 文件页提示「文件管理需要新版路由助手」 | 旧版助手没有 `fs_*` 方法：到「设置 → 路由助手 → 查看安装命令」复制最新命令，在路由器上覆盖执行一次后点「重新检测」 |
+| 上传 / 下载提示超过 64 MB | 为避免 ubus 分块传输耗时过长，App 内单个文件上限 64 MB（文本预览上限 400 KB、图片预览上限 16 MB）；更大的视频 / 镜像请用 SMB、DLNA 或 iStoreOS 网页文件管理 |
+| 删除 / 重命名提示“不能操作系统根目录或挂载点” | 助手的安全保护：不允许删除 / 移动 `/bin`、`/etc` 这类根级目录，也不允许删除挂载点本身（如 `/mnt/sata1_4`）；可在其内部继续操作文件与子文件夹 |
+| 文件页显示「路由器缺少 hexdump 工具」 | 文件内容以十六进制分块传输，依赖 busybox 默认自带的 `hexdump`；极简固件若裁掉了它，可在路由器上 `opkg install busybox` 或改用 SSH / SMB |
 | 服务列表为空 / 未能读取服务列表 | 原生 `rc.list` 在 iStoreOS 上会逐个脚本 fork 执行 `running`，常超过 8 秒而超时（v0.2.0 的 8 秒超时即此原因）。v0.3.0 起改由路由助手 `services` 读取（几十毫秒）；旧版助手没有该方法，重新执行第 2 节安装命令并重启 rpcd 即可，页面会显示具体失败原因并可点「重新读取」 |
 | 流量不动 | `luci-rpc getNetworkDevices` 无统计字段且 `/proc/net/dev` 读取失败；安装路由助手后可改走助手读取 |
 | 设备全显示“未知设备” | 路由器没给出主机名（常见于手机、智能家居）；在设备页点该设备设置备注名即可，备注按 MAC 保存在手机本地，可随时修改或清除 |
 | 网页版 LuCI 没有自动登录 | LuCI 登录 Cookie 名随版本变化，退化为在网页里手输一次 |
+| 某些文件名（含换行或 `"` 等特殊字符）操作失败 | 路径以 UTF-8 十六进制传给助手，常见中文、空格、单引号、`$`、`&` 均可正常处理；含换行符的文件名暂不支持 |
 
 ## 后续可加
 
-- 修改 UCI 配置与文件写入（带 diff 与备份）
+- 文件管理的移动 / 复制粘贴、批量选择与回收站
+- 文本编辑保存前自动备份（`*.bak`）与 diff 预览
 - 通过 `file exec` 的 `iwinfo` / `nft list ruleset` 展示无线客户端与防火墙
 - 快捷指令 / 小组件：到家自动刷新、异常告警
 - 密码管理器自动填充（`textContentType(.password)` 已预留）

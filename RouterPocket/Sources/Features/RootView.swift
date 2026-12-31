@@ -42,8 +42,8 @@ struct MainTabs: View {
                 .tabItem { Label("设备", systemImage: "desktopcomputer") }
             ServicesView()
                 .tabItem { Label("服务", systemImage: "bolt.horizontal.circle") }
-            ConsoleView()
-                .tabItem { Label("终端", systemImage: "terminal") }
+            FileManagerView()
+                .tabItem { Label("文件", systemImage: "folder") }
             SettingsView()
                 .tabItem { Label("设置", systemImage: "gearshape") }
         }

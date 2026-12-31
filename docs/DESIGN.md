@@ -12,7 +12,9 @@
 ```mermaid
 flowchart LR
     subgraph iPhone["iPhone · RouterPocket（SwiftUI）"]
-        V[Views\n概览 / 设备 / 服务 / 终端 / 设置] --> S[AppStore @MainActor]
+        V[Views\n概览 / 设备 / 服务 / 文件 / 设置] --> S[AppStore @MainActor]
+        F[FileBrowserModel\n浏览 / 上传 / 重命名 / 删除] --> S
+        V --> F
         S --> C[UbusClient actor\nJSON-RPC over /ubus]
         S --> K[KeychainStore]
         S --> L[LocalAuthentication]
@@ -20,7 +22,7 @@ flowchart LR
     end
     subgraph Router["iStoreOS 22.03.7"]
         U[uhttpd + mod-ubus\n/ubus] --> R[rpcd\nsession / system / rc\nfile / luci-rpc]
-        R --> H[路由助手\n/usr/libexec/rpcd/routerpocket\nstats / drop_caches / read / services]
+        R --> H[路由助手\n/usr/libexec/rpcd/routerpocket\nstats / drop_caches / read / services\nfs_mounts / fs_list / fs_read / fs_write / fs_mkdir / fs_rename / fs_delete]
         W --> C2[LuCI / ttyd]
     end
     C -->|"POST /ubus (HTTP/HTTPS)"| U
@@ -48,7 +50,11 @@ flowchart LR
 | 启停 / 自启 | `rc.init {name,action}` | `start/stop/restart/enable/disable` | 二次确认后执行 |
 | 重启路由 | `system.reboot` | — | `file.exec /sbin/reboot`（在 22.03 ACL 白名单内，无需助手） |
 | 释放缓存 | `routerpocket.drop_caches` | 助手执行 `sync; echo 3 > /proc/sys/vm/drop_caches`，成功后刷新 `system.info` | `file.exec /bin/sh -c …`（仅旧固件允许）；仍被拒时提示去「设置 → 路由助手」并返回明确文案 |
-| 文件浏览 / 读取 | `file.list {path}`；`file.read {path}`（ACL 仅放行 `list`，读 `/etc/config/*` 被拒） | 只读；目录项 `type=directory` | 助手 `read {path}`（JSON 转义文本，≤128 KB） |
+| 存储挂载点 | `routerpocket.fs_mounts` | 助手执行 `df -kP`，过滤 tmpfs / proc / sys / dev / 只读 `/rom` 等伪文件系统，返回 `fs, mount, total, used, avail`（字节） | 顶部“存储位置”只显示根目录，不影响文件浏览 |
+| 目录列表 | `routerpocket.fs_list {path_hex}` | 一次 `ls -lanA`（C locale）由 awk 解析：权限首字符判类型（d / - / l），第 5 列大小，第 6-8 列日期时间转 epoch，剩余整段为名称（保留空格，解析 `link -> target`）；兼容单数字日、旧年份、设备节点 `maj, min` | 失败时页面显示原因与「重新检测」；旧版助手没有 `fs_*` 时进入“需要新版路由助手”引导 |
+| 文件读取 | `routerpocket.fs_read {path_hex, offset, length}` | 每块 24 KB（十六进制 48 KB + JSON 外壳 < 64 KB 单请求限制），`hexdump -v -s OFF -N LEN -e '1/1 "%02x"'` 转十六进制；App 端 `Data(hex:)` 还原，二进制安全 | 文本预览失败按二进制处理；图片 / 文件超过上限提示用 SMB / 网页 |
+| 文件写入 | `routerpocket.fs_write {path_hex, mode, data}` | `mode=start/append/finish/abort`；数据为十六进制，助手用 C locale 下的 awk `printf "%c"` 逐字节解码写入 `<path>.rp-upload`，`finish` 时 `mv -f` 原子替换目标；路径以 UTF-8 十六进制传输，避免引号 / 中文 / 空格转义问题 | 失败或取消时发送 `abort` 清理临时文件；单文件上限 64 MB |
+| 新建 / 重命名 / 删除 | `routerpocket.fs_mkdir / fs_rename {from_hex, to_hex} / fs_delete {path_hex}` | `mkdir`、`mv`、`rm -rf`；`rp_valid_path` 拒绝非绝对路径、`..`、`.` 段落；删除与重命名拒绝根级目录（少于两级路径）与 `/proc/mounts` 中的挂载点 | 错误码映射为中文提示（同名已存在 / 挂载点 / 受保护 / 权限不足 / 磁盘只读等） |
 | LuCI 网页 + 终端 | `POST /cgi-bin/luci/`（表单登录拿 `sysauth*` Cookie）后注入 `WKWebView` | Cookie 名随版本不同，统一按响应头解析 | 自动登录失败则让用户在网页里手输一次 |
 
 ## 4. 关键流程
@@ -69,10 +75,15 @@ flowchart LR
 - 设备备注：`AppStore.deviceAliases: [mac: 名称]` 持久化到 UserDefaults（`rp.deviceAliases`，仅本机、上限 40 字），按小写 MAC 匹配，与路由器配置解耦；`DevicesView` 点击行或长按弹出 `DeviceAliasSheet` 编辑，搜索时同时匹配备注。
 - `RouterService`：只保留 `running`、`enabled` 两个布尔值，足够驱动列表和菜单。
 
-### 4.3 终端与配置文件
+### 4.3 文件管理（类 NAS 浏览器）
 
-- **原生部分**：`file.list` 负责目录浏览（ACL 放行 `list`）；读取文件先试 `file.read`，被路径 ACL 拒绝时改走 `routerpocket.read`。适合把 `network`、`dhcp`、`firewall` 等配置贴出来看或改到别处编辑。
-- **网页部分**：一键打开内嵌 LuCI；若设备装了 `luci-app-ttyd`，可在网页里进完整交互终端。这是在不引入 SSH 库、控制包体积前提下的折中；后续若必须原生 SSH，再单独引入 `swift-nio-ssh`。
+- **入口**：底部「文件」标签（替换原只读「终端」页），右上角保留地球图标打开内嵌 LuCI（自动登录，可进 ttyd 终端）。`FileBrowserModel` 管目录状态、排序 / 过滤 / 隐藏文件开关与上传任务，`FileManagerView` 负责呈现；实际 ubus 调用集中在 `AppStore` 的 `fs_*` API。
+- **存储位置**：顶部横向标签显示「根目录」与各挂载盘（`fs_mounts`，如 `sata1_4`、`overlay`），副标题为可用空间；点击即切换目录；面包屑显示当前路径并可点任意上级跳转，左上角返回上一级。
+- **浏览**：`fs_list` 返回名称 / 类型 / 大小 / 修改时间；文件夹优先，再按名称（本地化自然排序）/ 大小 / 修改时间升或降序；默认隐藏 `.` 开头文件，菜单可切换；搜索框在当前目录内即时筛选。文件图标与颜色按扩展名区分（图片 / 视频 / 音频 / 压缩包 / PDF / 文本 / 其它）。
+- **预览与编辑**（`FilePreviewView`）：文本与未知扩展名读取前 400 KB 嗅探（合法 UTF-8 且无 NUL 视为文本），可全屏编辑并用 `fs_write` 保存（超过 400 KB 只读并提示）；图片（≤16 MB）分块下载后 `UIImage` 预览；视频 / 音频 / PDF / 压缩包等显示类型、大小、时间、完整路径，可“下载并分享”到系统分享面板（存储到“文件”、相册等）；分享前写入临时目录再交给 `UIActivityViewController`。预览内也可重命名 / 删除。
+- **上传**：`fileImporter` 多选外部文件 → `Data(contentsOf:)`（先开安全作用域）→ `writeRemoteFile` 每 24 KB 一块顺序 `fs_write`，底部进度卡片显示文件名、序号、百分比并可取消；取消 / 失败时 `abort` 清理 `.rp-upload`。
+- **限制**：单文件 64 MB（ubus 分块往返耗时与内存折中）；单次上传串行处理多文件；不提供移动 / 复制粘贴 / 批量选择；含换行符的文件名不支持。
+- **权限与安全**：写操作位于主列表长按菜单（重命名 / 复制路径 / 删除）与预览菜单，删除有破坏性确认并说明文件夹将递归删除；助手侧拒绝操作根级目录与挂载点，`..` 路径直接判非法；App 不缓存目录与文件内容，预览关闭即释放。
 
 ### 4.4 路由助手（routerpocket）协议与安装
 
@@ -81,16 +92,23 @@ OpenWrt 22.03 的 rpcd 对 `file` 插件做了两层白名单：ubus 方法层�
 | 项 | 说明 |
 | --- | --- |
 | 脚本位置 | `/usr/libexec/rpcd/routerpocket`（`chmod 755`） |
-| ACL | `/usr/share/rpcd/acl.d/routerpocket.json`：`read: {ubus: {routerpocket: [stats, read, services]}}`、`write: {ubus: {routerpocket: [drop_caches]}}` |
-| `list` | 输出 `{"stats":{},"drop_caches":{},"read":{"path":"String"},"services":{}}` |
+| ACL | `/usr/share/rpcd/acl.d/routerpocket.json`：`read: {ubus: {routerpocket: [stats, read, services, fs_mounts, fs_list, fs_read]}}`、`write: {ubus: {routerpocket: [drop_caches, fs_write, fs_mkdir, fs_rename, fs_delete]}}` |
+| `list` | 输出 `{"stats":{},"drop_caches":{},"read":{"path":"String"},"services":{},"fs_mounts":{},"fs_list":{"path_hex":"String"},"fs_read":{"path_hex":"String","offset":0,"length":0},"fs_write":{"path_hex":"String","mode":"String","data":"String"},"fs_mkdir":{"path_hex":"String"},"fs_rename":{"from_hex":"String","to_hex":"String"},"fs_delete":{"path_hex":"String"}}` |
 | `stats` | `{"cpu":"u n s i w irq sirq steal","temps":[45000,…]}`，只输出数字，无转义问题 |
 | `drop_caches` | `sync` + `echo 3 > /proc/sys/vm/drop_caches`，返回 `{"ok":true}` 或 `{"error":"…"}` |
 | `read` | 入参 `{"path":"/etc/config/network"}`；仅普通文件，`head -c 131072` 截断，awk 逐字符做 JSON 转义（反斜杠 / 引号 / 制表符 / 换行），返回 `{"data":"…"}` |
 | `services` | 不需入参；运行状态来自 `ubus call service list`（awk 字符扫描跟踪对象深度，只认 `instances.<inst>.running=true`，不会被 `data`/`env` 里的同名字段误判），自启状态来自 `/etc/rc.d/S??<name>` 可执行文件；返回 `{"services":{"<name>":{"running":bool,"enabled":bool}}}`，全程无逐服务 fork |
+| `fs_mounts` | `df -kP`（失败回退 `df -k`）→ awk 过滤伪文件系统与 `/proc,/sys,/dev,/tmp,/rom` 下的挂载，返回 `{"mounts":[{fs,mount,total,used,avail}]}`（KB × 1024，避免单位歧义） |
+| `fs_list` | 入参 `{"path_hex":"<UTF-8 十六进制路径>"}`；`[ -d ]` 预检后 `ls -lanA` 交给 awk 生成 `{"entries":[{name,type,size,mtime,target?}]}`；`type` 取 `dir/file/link/other`；`mtime` 由 `Mon DD HH:MM`（当年，月份大于当前月视为去年）或 `Mon DD YYYY` 结合 `date +%z` 换算为 epoch；名称做 JSON 转义 |
+| `fs_read` | 入参 `{"path_hex":…,"offset":N,"length":N}`，`length` 上限 65536；`hexdump -v -s OFF -N LEN -e '1/1 "%02x"'` + `tr -d` 去空白；返回 `{"hex":"…","length":字节数}`；`hexdump` 不存在返回 `{"error":"hexdump missing"}` |
+| `fs_write` | 入参 `{"path_hex":…,"mode":"start/append/finish/abort","data":"<十六进制>"}`；先校验目标不是目录、父目录存在且路径合法；awk 逐对十六进制字符转 `printf "%c"` 写入 `.rp-upload`；`finish` 时 `mv -f` 覆盖目标（Linux 同目录内原子替换）；失败返回 `{"error":"write failed"}` |
+| `fs_mkdir` / `fs_rename` / `fs_delete` | `mkdir "$path"`；`mv "$from" "$to"`（目标已存在即拒绝，不静默覆盖）；`rm -rf "$path"`；删除与重命名前检查：路径至少两级、不是 `/proc/mounts` 里的挂载点，否则返回 `protected` / `mount point` |
 | 安装 | 一段 heredoc 命令：写脚本 + ACL → `/etc/init.d/rpcd restart`；App「设置 → 路由助手」可复制命令并「重新检测」 |
 | 卸载 | 删除两个文件后重启 rpcd；App 会在下次刷新时探测到对象消失并回退旧通道 |
 
-兼容性：脚本只用 POSIX sh、awk、sed、tr、head 等 busybox 自带工具（不依赖默认未启用的 base64），x86 与 ARM 的 OpenWrt 22.03 / 21.02 均可运行。
+兼容性：脚本只用 POSIX sh、awk、sed、tr、head、ls、df、mv、mkdir、rm 与 busybox 默认启用的 `hexdump`（**不使用**默认关闭的 base64 / xxd / od / stat），开头 `export LC_ALL=C` 固定日期格式与 awk 字节语义（`printf "%c"` 输出原始字节，含 NUL 与 ≥0x80）；x86 与 ARM 的 OpenWrt 22.03 / 21.02 均可运行。
+
+传输分块：ubus blobmsg 单条消息在 22.03 的构建上限为 1 MB，但 `uhttpd-mod-ubus` 对请求体有 64 KB 级别限制（新版本显式 `UH_UBUS_MAX_POST_SIZE = 65536`），因此 App 固定用 24 KB 原始字节 → 十六进制 48 KB + JSON 外壳，单次请求与响应都留有余量；代价是 1 MB 文件约 43 次往返。
 
 ## 5. 安全模型
 
@@ -100,6 +118,9 @@ OpenWrt 22.03 的 rpcd 对 `file` 插件做了两层白名单：ubus 方法层�
 | 会话被复用 | Token 只存在 `UbusClient` 内存中，断开即 `session.destroy` |
 | 明文窃听 | 依赖用户自有 VPN；如走域名则 HTTPS + 可选自签证书校验 |
 | 误操作断网 | 重启 / 停止 / 重启服务全部二次确认并说明影响 |
+| 文件误删 / 误改 | 删除前二次确认并说明目录将递归删除；助手拒绝操作根级目录与挂载点；重命名不覆盖同名文件；写入先落到 `.rp-upload` 再原子替换，避免半截文件 |
+| 路径注入 | 路径以 UTF-8 十六进制传入（`path_hex` 等），助手在 shell 中始终加引号使用；拒绝 `..` / `.` 路径段与相对路径；不支持含换行的文件名 |
+| 大文件拖垮会话 | 单文件上限 64 MB、分块 24 KB、每块独立 15 秒超时，上传可随时取消并清理临时文件 |
 | 旁人翻手机 | 可选面容 ID，后台即锁定；生物识别失败不回退到密码 |
 | 网页会话残留 | WKWebView 使用 `nonPersistent()` 数据存储，关闭即清 Cookie |
 
@@ -110,10 +131,12 @@ OpenWrt 22.03 的 rpcd 对 `file` 插件做了两层白名单：ubus 方法层�
 - `session.login` 默认 5 分钟空闲超时；App 在前台每 3 秒刷新会续期，退到后台或 rpcd 重启后旧会话失效，`UbusClient` 自动重登一次。
 - x86 温度路径不统一：助手会扫描 `thermal_zone{0..2}` 与 `hwmon{0..2}/temp1_input`，读不到显示 `—` 且不影响其他指标；虚拟化环境可能确实没有传感器。
 - 默认地址按 iStoreOS 习惯预设为 `192.168.100.1`，可在配置页改任意 LAN IP 或域名。
+- iStoreOS 的 `ls -lanA`、`df -kP`、`hexdump -e` 均为 busybox 1.35 默认启用项；若极简固件裁掉 `hexdump`，文件读写会返回明确错误提示。目录时间依赖 C locale 下的 `Mon DD HH:MM / YYYY` 格式，脚本已固定 `LC_ALL=C`。
+- root 分区是 overlayfs（可写层在 `/overlay`），修改 `/etc/config` 等文件会写入 overlay 并持久化；`/rom` 为只读，助手拒绝删除根级目录可避免误伤系统。
 
 ## 7. 已知限制 / 下一步
 
-1. **写操作有限**：当前原生仅支持服务启停、释放缓存、重启；UCI 修改（改 Wi-Fi、改端口转发）规划为后续版本，需配 diff + 回滚。
+1. **文件管理范围**：当前支持浏览、新建文件夹、重命名、删除、上传、下载分享与文本在线编辑；移动 / 复制粘贴、批量选择、回收站、保存前自动备份与 diff 预览留待后续。单文件传输上限 64 MB（按 24 KB 分块，越大的文件往返次数越多）。
 2. **流量口径**：多拨 / 多 WAN 或 PPPoE 重连瞬间会出现一次归零跳变，属正常现象。
 3. **无线客户端**：22.03 的 `getWirelessDevices` 字段不稳定，暂未做原生无线页，可在 LuCI 网页查看。
 4. **自签续期**：TrollStore 之外的方式依赖证书有效期；免费 Apple ID 7 天需重签，建议在设置页显示证书到期提示（规划中）。

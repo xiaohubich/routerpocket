@@ -87,15 +87,46 @@ struct RouterService: Identifiable, Equatable {
     var id: String { name }
 }
 
-// MARK: - 文件
+// MARK: - 文件管理（路由助手 fs_*）
 
-struct RouterFile: Identifiable, Equatable {
-    var name: String
-    var path: String
-    var isDirectory: Bool
-    var size: Int64
+struct RemoteMount: Identifiable, Equatable {
+    let fs: String
+    let mount: String
+    let total: Int64
+    let used: Int64
+    let avail: Int64
+
+    var id: String { mount }
+
+    var displayName: String {
+        if mount == "/" { return "根目录" }
+        let name = (mount as NSString).lastPathComponent
+        return name.isEmpty ? mount : name
+    }
+
+    var usedFraction: Double {
+        guard total > 0 else { return 0 }
+        return max(0, min(1, Double(used) / Double(total)))
+    }
+}
+
+enum RemoteEntryKind: String {
+    case directory = "dir"
+    case file = "file"
+    case link = "link"
+    case other = "other"
+}
+
+struct RemoteEntry: Identifiable, Equatable {
+    let name: String
+    let path: String
+    let kind: RemoteEntryKind
+    let size: Int64
+    let mtime: Date?
+    let linkTarget: String?
 
     var id: String { path }
+    var isDirectory: Bool { kind == .directory }
 }
 
 // MARK: - 字典取值辅助（ubus 返回的 JSON 是 [String: Any]）

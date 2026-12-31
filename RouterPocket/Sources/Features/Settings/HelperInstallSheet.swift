@@ -41,7 +41,7 @@ struct HelperInstallSheet: View {
             Text("为什么需要路由助手")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.white)
-            Text("OpenWrt 22.03 的 rpcd 对 file.exec / file.read 采用命令与路径白名单：任意命令（包括释放缓存）会被拒绝（错误 6），/proc/stat、/sys/class/thermal、/etc/config 也不允许读取。\n在路由器上安装一个几十行的 rpcd 小脚本后，CPU 使用率、温度、释放缓存和配置文件查看即可正常工作；脚本只做四件事：读统计信息、读文本文件、释放页缓存、汇总服务列表。")
+            Text("OpenWrt 22.03 的 rpcd 对 file.exec / file.read 采用命令与路径白名单：任意命令（包括释放缓存）会被拒绝（错误 6），/proc/stat、/sys/class/thermal、/etc/config 也不允许读取。\n在路由器上安装一个 rpcd 小脚本后，CPU 使用率、温度、释放缓存、服务列表、文件浏览 / 上传 / 下载 / 编辑即可正常工作；脚本只做这些事：读统计信息、读文本、释放页缓存、汇总服务列表、列出与读写文件。")
                 .font(.system(size: 11))
                 .foregroundStyle(Theme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -60,7 +60,7 @@ struct HelperInstallSheet: View {
                 .foregroundStyle(.white)
             stepRow(1, "用 SSH 登录路由器，或打开 LuCI 的「系统 → 终端」（本 App 终端页右上角地球图标可进 LuCI）。")
             stepRow(2, "复制下面的命令，完整粘贴并回车执行，看到 RouterPocket helper installed 即成功。")
-            stepRow(3, "回到这里点「重新检测」，CPU 使用率、温度与服务列表会在几秒内出现。")
+            stepRow(3, "回到这里点「重新检测」，CPU 使用率、温度、服务列表与文件管理会在几秒内出现。")
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
@@ -138,9 +138,13 @@ struct HelperInstallSheet: View {
                     let ok = await store.detectHelper()
                     checking = false
                     checkOK = ok
-                    checkMessage = ok
-                        ? "检测成功：CPU 使用率、温度、释放缓存、配置文件读取与服务列表已启用"
-                        : "还没检测到助手。确认命令完整执行、看到 installed 输出后再试"
+                    if ok {
+                        checkMessage = store.fileHelperReady
+                            ? "检测成功：CPU、温度、释放缓存、服务列表与文件管理已启用"
+                            : "检测到旧版助手（CPU / 服务可用），文件管理需要新版：请重新复制上面的命令执行一次"
+                    } else {
+                        checkMessage = "还没检测到助手。确认命令完整执行、看到 installed 输出后再试"
+                    }
                 }
             }
             if let checkMessage {

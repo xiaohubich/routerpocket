@@ -87,7 +87,7 @@ struct SettingsView: View {
 
                     section("关于") {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("RouterPocket 0.3.0")
+                            Text("RouterPocket 0.4.0")
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(.white)
                             Text("OpenWrt / iStoreOS 局域网控制台 · iOS 16+ · 通过 /ubus 与 rpcd 通信，不依赖云端")
@@ -135,7 +135,7 @@ struct SettingsView: View {
                     Text(helperTitle)
                         .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(.white)
-                    Text("CPU 使用率、CPU 温度、释放缓存和配置文件查看都依赖它。OpenWrt 22.03 的 rpcd 默认禁止通过 ubus 读取 /proc/stat、/etc/config 或执行命令，只需在路由器上一次性安装这个只读小脚本（stats / read / drop_caches），重启后仍然有效。")
+                    Text("CPU 使用率、CPU 温度、释放缓存、服务列表和文件管理都依赖它。OpenWrt 22.03 的 rpcd 默认禁止通过 ubus 读取 /proc/stat、/etc/config 或执行命令，只需在路由器上一次性安装这个小脚本（stats / read / drop_caches / services / fs_*），重启后仍然有效。文件管理需要 v0.4.0 起的新版助手，旧版请重新复制安装命令覆盖。")
                         .font(.system(size: 11))
                         .foregroundStyle(Theme.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)

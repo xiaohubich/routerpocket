@@ -5,12 +5,20 @@ import Foundation
 /// 背景：OpenWrt 22.03 的 rpcd 对 `file read` / `file write` / `file exec` 采用
 /// **路径级 ACL 白名单**（`/etc/config/*`、`/proc/stat` 均不可读，任意命令不可执行），
 /// 因此仅靠 ubus 无法采样 CPU、读取配置文件或释放缓存。
-/// 助手脚本以 root 身份运行，只做四件事：
-/// - `stats`      返回 /proc/stat 首行计数与 thermal/hwmon 温度读数
-/// - `drop_caches` 执行 sync + 写入 /proc/sys/vm/drop_caches
-/// - `read`       读取文本文件（最多 128 KB，JSON 转义后返回）
-/// - `services`   一次扫描 /etc/init.d、/etc/rc.d 与 procd 服务表，返回全部服务的运行/自启状态
+/// 助手脚本以 root 身份运行，提供这些方法：
+/// - `stats`        返回 /proc/stat 首行计数与 thermal/hwmon 温度读数
+/// - `drop_caches`  执行 sync + 写入 /proc/sys/vm/drop_caches
+/// - `read`         读取文本文件（最多 128 KB，JSON 转义后返回；旧通道保留）
+/// - `services`     一次扫描 /etc/init.d、/etc/rc.d 与 procd 服务表，返回全部服务的运行/自启状态
 ///   （原生 `rc.list` 会为每个脚本 fork 一次 `running`，iStoreOS 上常超过 8 秒导致超时）
+/// - `fs_mounts`    解析 `df -kP`，返回可用存储挂载点与容量
+/// - `fs_list`      列出目录（`ls -lanA` 一次解析名称 / 类型 / 大小 / 修改时间）
+/// - `fs_read`      按偏移分块读取文件，返回十六进制（单块最大 64 KB，App 用 24 KB）
+/// - `fs_write`     分块写入：start / append / finish / abort，先写 `<path>.rp-upload` 再原子替换
+/// - `fs_mkdir` / `fs_rename` / `fs_delete`  新建文件夹、重命名、递归删除（保护根级目录与挂载点）
+///
+/// 文件路径参数一律以 UTF-8 的十六进制传递（`path_hex` / `from_hex` / `to_hex`），
+/// 避免 JSON 与 Shell 引号转义问题；脚本开头 `export LC_ALL=C` 固定日期与字节语义。
 enum RouterHelper {
     static let object = "routerpocket"
 
@@ -18,7 +26,59 @@ enum RouterHelper {
     static let installCommand: String = #"""
     cat > /usr/libexec/rpcd/routerpocket <<'RPEOF'
     #!/bin/sh
-    # RouterPocket helper for rpcd: stats / drop_caches / read / services
+    # RouterPocket helper for rpcd:
+    #   stats / drop_caches / read / services
+    #   fs_mounts / fs_list / fs_read / fs_write / fs_mkdir / fs_rename / fs_delete
+    export LC_ALL=C
+
+    rp_param() {
+        printf '%s' "$args" | sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
+    }
+
+    rp_num() {
+        printf '%s' "$args" | sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1
+    }
+
+    rp_hex_data() {
+        printf '%s' "$args" | sed -n 's/.*"data"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]*\)".*/\1/p' | head -n 1
+    }
+
+    # 路径一律以十六进制 UTF-8 传输（参数名 <name>_hex），避免 JSON 转义与 Shell 引号问题
+    rp_path_param() {
+        h=$(printf '%s' "$args" | sed -n 's/.*"'"$1"'_hex"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]*\)".*/\1/p' | head -n 1)
+        [ -n "$h" ] || return 0
+        printf '%s' "$h" | rp_hex_decode
+    }
+
+    rp_hex_decode() {
+        LC_ALL=C awk 'BEGIN { h = "0123456789ABCDEF" }
+        {
+            s = toupper($0)
+            n = length(s)
+            for (i = 1; i + 1 <= n; i += 2) {
+                a = index(h, substr(s, i, 1)) - 1
+                b = index(h, substr(s, i + 1, 1)) - 1
+                if (a < 0 || b < 0) continue
+                printf "%c", a * 16 + b
+            }
+        }'
+    }
+
+    rp_valid_path() {
+        case "$1" in
+        /*) ;;
+        *) return 1 ;;
+        esac
+        case "$1" in
+        *"/../"*|*"/.."|*"/./"*|*"/.") return 1 ;;
+        esac
+        [ "$1" != "/" ] || return 1
+        return 0
+    }
+
+    rp_is_mountpoint() {
+        LC_ALL=C awk -v p="$1" '$2 == p { f = 1 } END { exit(f ? 0 : 1) }' /proc/mounts 2>/dev/null
+    }
 
     rp_read_stats() {
         cpu=""
@@ -51,7 +111,7 @@ enum RouterHelper {
 
     rp_read_file() {
         args=$(cat)
-        path=$(printf '%s' "$args" | sed -n 's/.*"path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+        path=$(rp_param path)
         case "$path" in
             /*) ;;
             *) echo '{"error":"invalid path"}'; return 0 ;;
@@ -168,9 +228,236 @@ enum RouterHelper {
         }'
     }
 
+    rp_fs_mounts() {
+        out=$(LC_ALL=C df -kP 2>/dev/null)
+        if [ -z "$out" ]; then
+            out=$(LC_ALL=C df -k 2>/dev/null)
+        fi
+        printf '%s\n' "$out" | LC_ALL=C awk '
+        BEGIN { first = 1; n = 0; printf "{\"mounts\":[" }
+        {
+            if (first) { first = 0; next }
+            if (NF < 6) next
+            fs = $1
+            total = $2 + 0
+            used = $3 + 0
+            avail = $4 + 0
+            mnt = $6
+            if (fs ~ /^(tmpfs|devtmpfs|proc|sysfs|cgroup|cgroup2|none|mqueue|debugfs|tracefs|securityfs|pstore|bpf|hugetlbfs|configfs|fusectl|devpts|ramfs|rootfs)$/) next
+            if (mnt ~ /^\/(proc|sys|dev|tmp|rom)(\/|$)/) next
+            if (total <= 0) next
+            if (seen[mnt]++) next
+            gsub(/\\/, "\\\\", fs); gsub(/"/, "\\\"", fs)
+            gsub(/\\/, "\\\\", mnt); gsub(/"/, "\\\"", mnt)
+            printf "%s{\"fs\":\"%s\",\"mount\":\"%s\",\"total\":%.0f,\"used\":%.0f,\"avail\":%.0f}", (n++ ? "," : ""), fs, mnt, total * 1024, used * 1024, avail * 1024
+        }
+        END { printf "]}\n" }'
+    }
+
+    rp_fs_list() {
+        args=$(cat)
+        path=$(rp_path_param path)
+        case "$path" in
+            /*) ;;
+            *) echo '{"error":"invalid path"}'; return 0 ;;
+        esac
+        if [ ! -d "$path" ]; then
+            if [ -e "$path" ]; then echo '{"error":"not a directory"}'; else echo '{"error":"not found"}'; fi
+            return 0
+        fi
+        tz=$(date +%z)
+        cury=$(date +%Y)
+        curm=$(date +%m)
+        LC_ALL=C ls -lanA "$path" 2>/dev/null | LC_ALL=C awk -v tz="$tz" -v cury="$cury" -v curm="$curm" '
+        BEGIN {
+            mons = "JanFebMarAprMayJunJulAugSepOctNovDec"
+            sign = (substr(tz, 1, 1) == "-") ? -1 : 1
+            tzoff = sign * ((substr(tz, 2, 2) + 0) * 3600 + (substr(tz, 4, 2) + 0) * 60)
+            first = 1
+            printf "{\"entries\":["
+        }
+        {
+            line = $0
+            if (match(line, /^[^ ]+ +[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+ +[A-Za-z]+ +[0-9]+ +[0-9][0-9:]* +/)) {
+                pre = substr(line, 1, RLENGTH)
+                name = substr(line, RLENGTH + 1)
+                gsub(/  +/, " ", pre); sub(/^ +/, "", pre); sub(/ +$/, "", pre)
+                nf = split(pre, a, " ")
+                size = a[5] + 0
+                mon = a[6]; day = a[7] + 0; tim = a[8]
+            } else if (match(line, /^[^ ]+ +[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+, +[0-9]+ +[A-Za-z]+ +[0-9]+ +[0-9][0-9:]* +/)) {
+                pre = substr(line, 1, RLENGTH)
+                name = substr(line, RLENGTH + 1)
+                gsub(/  +/, " ", pre); sub(/^ +/, "", pre); sub(/ +$/, "", pre)
+                nf = split(pre, a, " ")
+                size = 0
+                mon = a[7]; day = a[8] + 0; tim = a[9]
+            } else {
+                next
+            }
+            perm = substr(a[1], 1, 1)
+            type = "other"
+            if (perm == "d") type = "dir"
+            else if (perm == "-") type = "file"
+            else if (perm == "l") type = "link"
+            target = ""
+            if (type == "link") {
+                ti = index(name, " -> ")
+                if (ti > 0) { target = substr(name, ti + 4); name = substr(name, 1, ti - 1) }
+            }
+            if (name == "" || name == "." || name == "..") next
+            mi = (index(mons, mon) + 2) / 3
+            mtime = 0
+            if (mi >= 1 && mi <= 12 && mi == int(mi)) {
+                if (index(tim, ":") > 0) {
+                    yr = cury + 0
+                    if (mi > curm + 0) yr--
+                    split(tim, hm, ":")
+                    hh = hm[1] + 0; mm = hm[2] + 0
+                } else {
+                    yr = tim + 0
+                    hh = 0; mm = 0
+                }
+                if (yr > 1970) mtime = days_from_civil(yr, mi, day) * 86400 + hh * 3600 + mm * 60 - tzoff
+            }
+            name = esc(name)
+            printf "%s{\"name\":\"%s\",\"type\":\"%s\",\"size\":%.0f,\"mtime\":%.0f", (first ? "" : ","), name, type, size, mtime
+            if (target != "") printf ",\"target\":\"%s\"", esc(target)
+            printf "}"
+            first = 0
+        }
+        END { printf "]}\n" }
+        function esc(s,   out, i, n, c, BS) {
+            BS = sprintf("%c", 92)
+            out = ""
+            n = length(s)
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (c == BS) out = out BS BS
+                else if (c == "\"") out = out BS "\""
+                else if (c == "\t") out = out BS "t"
+                else out = out c
+            }
+            return out
+        }
+        function days_from_civil(y, m, d,   era, yoe, doy, doe) {
+            if (m <= 2) { y -= 1; m += 12 }
+            era = int(y / 400)
+            yoe = y - era * 400
+            doy = int((153 * (m - 3) + 2) / 5) + d - 1
+            doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+            return era * 146097 + doe - 719468
+        }'
+    }
+
+    rp_fs_read() {
+        args=$(cat)
+        path=$(rp_path_param path)
+        off=$(rp_num offset)
+        len=$(rp_num length)
+        case "$path" in
+            /*) ;;
+            *) echo '{"error":"invalid path"}'; return 0 ;;
+        esac
+        [ -n "$off" ] || off=0
+        [ -n "$len" ] || len=24576
+        [ "$len" -gt 65536 ] && len=65536
+        [ "$len" -lt 1 ] && len=1
+        if [ -d "$path" ]; then echo '{"error":"is a directory"}'; return 0; fi
+        [ -f "$path" ] || { echo '{"error":"not found"}'; return 0; }
+        if ! command -v hexdump >/dev/null 2>&1; then echo '{"error":"hexdump missing"}'; return 0; fi
+        hex=$(hexdump -v -s "$off" -n "$len" -e '1/1 "%02x"' "$path" 2>/dev/null | tr -d ' \t\r\n')
+        printf '{"hex":"%s","length":%s}\n' "$hex" "$(( ${#hex} / 2 ))"
+    }
+
+    rp_fs_write() {
+        args=$(cat)
+        path=$(rp_path_param path)
+        mode=$(rp_param mode)
+        rp_valid_path "$path" || { echo '{"error":"invalid path"}'; return 0; }
+        if [ -d "$path" ]; then echo '{"error":"is a directory"}'; return 0; fi
+        tmp="$path.rp-upload"
+        case "$mode" in
+        start)
+            hex=$(rp_hex_data)
+            dir=${path%/*}
+            [ -n "$dir" ] || dir=/
+            if [ ! -d "$dir" ]; then echo '{"error":"parent not found"}'; return 0; fi
+            if printf '%s' "$hex" | rp_hex_decode > "$tmp" 2>/dev/null; then
+                echo '{"ok":true}'
+            else
+                rm -f "$tmp"
+                echo '{"error":"write failed"}'
+            fi
+            ;;
+        append)
+            hex=$(rp_hex_data)
+            if [ ! -f "$tmp" ]; then echo '{"error":"upload not started"}'; return 0; fi
+            if printf '%s' "$hex" | rp_hex_decode >> "$tmp" 2>/dev/null; then
+                echo '{"ok":true}'
+            else
+                echo '{"error":"write failed"}'
+            fi
+            ;;
+        finish)
+            if [ ! -f "$tmp" ]; then echo '{"error":"upload not started"}'; return 0; fi
+            if mv -f "$tmp" "$path" 2>/dev/null; then
+                echo '{"ok":true}'
+            else
+                rm -f "$tmp"
+                echo '{"error":"write failed"}'
+            fi
+            ;;
+        abort)
+            rm -f "$tmp"
+            echo '{"ok":true}'
+            ;;
+        *)
+            echo '{"error":"invalid mode"}'
+            ;;
+        esac
+    }
+
+    rp_fs_mkdir() {
+        args=$(cat)
+        path=$(rp_path_param path)
+        rp_valid_path "$path" || { echo '{"error":"invalid path"}'; return 0; }
+        if [ -e "$path" ]; then echo '{"error":"already exists"}'; return 0; fi
+        if mkdir "$path" 2>/dev/null; then echo '{"ok":true}'; else echo '{"error":"mkdir failed"}'; fi
+    }
+
+    rp_fs_rename() {
+        args=$(cat)
+        from=$(rp_path_param from)
+        to=$(rp_path_param to)
+        rp_valid_path "$from" || { echo '{"error":"invalid path"}'; return 0; }
+        rp_valid_path "$to" || { echo '{"error":"invalid path"}'; return 0; }
+        [ -e "$from" ] || [ -L "$from" ] || { echo '{"error":"not found"}'; return 0; }
+        case "$from" in
+            /*/*) ;;
+            *) echo '{"error":"protected"}'; return 0 ;;
+        esac
+        if rp_is_mountpoint "$from"; then echo '{"error":"mount point"}'; return 0; fi
+        if [ -e "$to" ] || [ -L "$to" ]; then echo '{"error":"already exists"}'; return 0; fi
+        if mv "$from" "$to" 2>/dev/null; then echo '{"ok":true}'; else echo '{"error":"rename failed"}'; fi
+    }
+
+    rp_fs_delete() {
+        args=$(cat)
+        path=$(rp_path_param path)
+        rp_valid_path "$path" || { echo '{"error":"invalid path"}'; return 0; }
+        case "$path" in
+            /*/*) ;;
+            *) echo '{"error":"protected"}'; return 0 ;;
+        esac
+        if rp_is_mountpoint "$path"; then echo '{"error":"mount point"}'; return 0; fi
+        [ -e "$path" ] || [ -L "$path" ] || { echo '{"error":"not found"}'; return 0; }
+        if rm -rf "$path" 2>/dev/null; then echo '{"ok":true}'; else echo '{"error":"delete failed"}'; fi
+    }
+
     case "$1" in
     list)
-        echo '{"stats":{},"drop_caches":{},"read":{"path":"String"},"services":{}}'
+        echo '{"stats":{},"drop_caches":{},"read":{"path":"String"},"services":{},"fs_mounts":{},"fs_list":{"path_hex":"String"},"fs_read":{"path_hex":"String","offset":0,"length":0},"fs_write":{"path_hex":"String","mode":"String","data":"String"},"fs_mkdir":{"path_hex":"String"},"fs_rename":{"from_hex":"String","to_hex":"String"},"fs_delete":{"path_hex":"String"}}'
         ;;
     call)
         case "$2" in
@@ -178,6 +465,13 @@ enum RouterHelper {
         drop_caches) rp_drop_caches ;;
         read) rp_read_file ;;
         services) rp_services ;;
+        fs_mounts) rp_fs_mounts ;;
+        fs_list) rp_fs_list ;;
+        fs_read) rp_fs_read ;;
+        fs_write) rp_fs_write ;;
+        fs_mkdir) rp_fs_mkdir ;;
+        fs_rename) rp_fs_rename ;;
+        fs_delete) rp_fs_delete ;;
         *) echo '{}' ;;
         esac
         ;;
@@ -190,9 +484,9 @@ enum RouterHelper {
     cat > /usr/share/rpcd/acl.d/routerpocket.json <<'JSONEOF'
     {
         "routerpocket": {
-            "description": "RouterPocket helper (stats, drop_caches, read, services)",
-            "read": { "ubus": { "routerpocket": [ "stats", "read", "services" ] } },
-            "write": { "ubus": { "routerpocket": [ "drop_caches" ] } }
+            "description": "RouterPocket helper (stats, drop_caches, read, services, file manager)",
+            "read": { "ubus": { "routerpocket": [ "stats", "read", "services", "fs_mounts", "fs_list", "fs_read" ] } },
+            "write": { "ubus": { "routerpocket": [ "drop_caches", "fs_write", "fs_mkdir", "fs_rename", "fs_delete" ] } }
         }
     }
     JSONEOF

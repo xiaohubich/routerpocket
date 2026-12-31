@@ -49,8 +49,16 @@ final class AppStore: ObservableObject {
     /// 服务列表读取失败的原因；为空表示没有错误
     @Published var servicesError: String?
     @Published var helperStatus: HelperStatus = .unknown
+    /// 路由助手是否支持文件管理（fs_* 方法）；旧版助手只支持 stats / read / services
+    @Published var fileHelperReady = false
     /// CPU 使用率不可用：固件禁止读 /proc/stat 且未安装路由助手
     @Published var cpuUnavailable = false
+
+    /// 文件传输分块大小（原始字节）。16 进制编码后 48 KB，加上 JSON 外壳仍低于
+    /// uhttpd / ubus 的 64 KB 单次请求限制。
+    static let fileChunkSize = 24576
+    /// 单个文件在 App 内上传 / 下载 / 分享的大小上限
+    static let maxTransferBytes: Int64 = 64 * 1024 * 1024
 
     private var client: UbusClient?
     private var lastTrafficSample: (rx: Int64, tx: Int64, at: Date)?
@@ -189,6 +197,7 @@ final class AppStore: ObservableObject {
             trafficHistory = []
             historyTX = []
             helperStatus = .unknown
+            fileHelperReady = false
             cpuSource = .probing
             cpuUnavailable = false
             services = []
@@ -225,6 +234,7 @@ final class AppStore: ObservableObject {
         lastUpdated = nil
         lastError = nil
         helperStatus = .unknown
+        fileHelperReady = false
         cpuSource = .probing
         cpuUnavailable = false
     }
@@ -426,6 +436,7 @@ final class AppStore: ObservableObject {
             cpuUnavailable = false
             await refreshCPU()
         }
+        fileHelperReady = ((try? await fetchMounts()) != nil)
         await refreshTemperature()
         await refreshServices()
         return true
@@ -771,71 +782,222 @@ final class AppStore: ObservableObject {
         }
     }
 
-    // MARK: 文件读写（file 对象 + 路由助手 read 回退）
+    // MARK: 文件管理（路由助手 fs_*：目录列表 / 分块读写 / 新建 / 重命名 / 删除 / 挂载点）
 
-    func listDirectory(_ path: String) async throws -> [RouterFile] {
+    /// 调用路由助手并统一处理 JSON 错误字段。
+    /// 助手未安装或版本过旧（没有该方法）时抛出可读提示，并把 fileHelperReady 置为 false。
+    private func helperCall(_ method: String, _ params: [String: Any] = [:],
+                            timeout: TimeInterval = 15) async throws -> [String: Any] {
         guard let client else { throw UbusError(code: 6, message: "尚未登录") }
-        let raw = try await client.call("file", "list", ["path": path])
-        let entries: [[String: Any]]
-        if let arr = raw as? [[String: Any]] {
-            entries = arr
-        } else if let dict = raw as? [String: Any], let arr = dict["entries"] as? [[String: Any]] {
-            entries = arr
-        } else {
-            entries = []
+        do {
+            let raw = try await client.call(RouterHelper.object, method, params, reloginOnDenied: false, timeout: timeout)
+            guard let dict = raw as? [String: Any] else {
+                throw UbusError(code: -3, message: "路由助手返回格式异常")
+            }
+            if let reason = dict["error"] as? String, !reason.isEmpty {
+                throw UbusError(code: -10, message: Self.helperErrorText(reason))
+            }
+            helperStatus = .installed
+            if method.hasPrefix("fs_") { fileHelperReady = true }
+            return dict
+        } catch let error as UbusError where error.code == 3 || error.code == 4 {
+            if method.hasPrefix("fs_") { fileHelperReady = false }
+            throw UbusError(code: error.code, message: "文件管理需要新版路由助手：请到「设置 → 路由助手」复制安装命令，在路由器上执行一次后重试")
+        } catch {
+            throw error
         }
-        return entries.compactMap { e in
-            let name = e.string("name")
-            guard !name.isEmpty, name != ".", name != ".." else { return nil }
-            let isDir = e.string("type") == "directory"
-            let full = path == "/" ? "/\(name)" : "\(path)/\(name)"
-            return RouterFile(name: name, path: full, isDirectory: isDir, size: e.int64("size"))
+    }
+
+    private nonisolated static func helperErrorText(_ code: String) -> String {
+        switch code {
+        case "invalid path": return "路径无效"
+        case "not found": return "文件或文件夹不存在"
+        case "not a directory": return "这不是文件夹"
+        case "is a directory": return "这是一个文件夹，不能当作文件读写"
+        case "not a regular file": return "只能读取普通文件"
+        case "already exists": return "同名文件或文件夹已存在"
+        case "protected": return "为安全起见，不能删除或重命名系统根目录下的目录"
+        case "mount point": return "不能删除或重命名挂载点"
+        case "parent not found": return "目标文件夹不存在"
+        case "upload not started": return "上传中断，请重试"
+        case "hexdump missing": return "路由器缺少 hexdump 工具，无法传输文件内容"
+        case "mkdir failed": return "新建文件夹失败：权限不足，或磁盘只读 / 已满"
+        case "rename failed": return "重命名失败：目标位置不可写，或磁盘已满"
+        case "delete failed": return "删除失败：没有权限，或文件正被占用"
+        case "write failed": return "写入失败：权限不足，或磁盘只读 / 已满"
+        default: return "操作失败（\(code)）"
+        }
+    }
+
+    // MARK: 字节 / 十六进制转换
+
+    nonisolated static func hexString(_ string: String) -> String {
+        hexString(Data(string.utf8))
+    }
+
+    nonisolated static func hexString(_ data: Data) -> String {
+        let digits = Array("0123456789abcdef".utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(data.count * 2)
+        for byte in data {
+            out.append(digits[Int(byte >> 4)])
+            out.append(digits[Int(byte & 0x0F)])
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    nonisolated static func data(fromHex hex: String) -> Data? {
+        let bytes = Array(hex.utf8)
+        guard bytes.count % 2 == 0 else { return nil }
+        func value(_ c: UInt8) -> UInt8? {
+            switch c {
+            case 48...57: return c - 48          // 0-9
+            case 65...70: return c - 55          // A-F
+            case 97...102: return c - 87         // a-f
+            default: return nil
+            }
+        }
+        var out = Data()
+        out.reserveCapacity(bytes.count / 2)
+        var i = 0
+        while i < bytes.count {
+            guard let hi = value(bytes[i]), let lo = value(bytes[i + 1]) else { return nil }
+            out.append((hi << 4) | lo)
+            i += 2
+        }
+        return out
+    }
+
+    // MARK: 存储挂载点与目录浏览
+
+    func fetchMounts() async throws -> [RemoteMount] {
+        let dict = try await helperCall("fs_mounts", [:], timeout: 15)
+        let arr = dict["mounts"] as? [[String: Any]] ?? []
+        return arr.compactMap { m -> RemoteMount? in
+            let mount = m.string("mount")
+            guard mount.hasPrefix("/") else { return nil }
+            return RemoteMount(fs: m.string("fs"), mount: mount,
+                               total: m.int64("total"), used: m.int64("used"), avail: m.int64("avail"))
         }
         .sorted { lhs, rhs in
-            if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
-            return lhs.name.lowercased() < rhs.name.lowercased()
+            if lhs.mount == "/" { return true }
+            if rhs.mount == "/" { return false }
+            return lhs.mount.localizedStandardCompare(rhs.mount) == .orderedAscending
         }
     }
 
-    func readFile(_ path: String) async throws -> String {
-        guard let client else { throw UbusError(code: 6, message: "尚未登录") }
+    func listRemoteDirectory(_ path: String) async throws -> [RemoteEntry] {
+        let dict = try await helperCall("fs_list", ["path_hex": Self.hexString(path)], timeout: 25)
+        let arr = dict["entries"] as? [[String: Any]] ?? []
+        return arr.compactMap { e -> RemoteEntry? in
+            let name = e.string("name")
+            guard !name.isEmpty, name != ".", name != ".." else { return nil }
+            let kind = RemoteEntryKind(rawValue: e.string("type")) ?? .other
+            let full = path == "/" ? "/" + name : path + "/" + name
+            let ts = e.double("mtime")
+            let target = e.string("target")
+            return RemoteEntry(name: name,
+                               path: full,
+                               kind: kind,
+                               size: e.int64("size"),
+                               mtime: ts > 0 ? Date(timeIntervalSince1970: ts) : nil,
+                               linkTarget: target.isEmpty ? nil : target)
+        }
+    }
 
-        // 1. 旧通道 file.read（旧固件或放宽过 ACL 时可用）
+    // MARK: 分块读写
+
+    /// 按偏移读取一块文件内容（原始字节）
+    func readRemoteChunk(path: String, offset: Int, length: Int) async throws -> Data {
+        let dict = try await helperCall("fs_read",
+                                        ["path_hex": Self.hexString(path), "offset": offset, "length": length],
+                                        timeout: 15)
+        guard let hex = dict["hex"] as? String else { return Data() }
+        guard let data = Self.data(fromHex: hex) else {
+            throw UbusError(code: -5, message: "文件数据校验失败，请重试")
+        }
+        return data
+    }
+
+    /// 读取文件的前 `length` 字节（用于文本预览 / 大文件截断读取）
+    func readRemotePrefix(path: String, length: Int, progress: ((Double) -> Void)? = nil) async throws -> Data {
+        var result = Data()
+        result.reserveCapacity(min(length, 8 * 1024 * 1024))
+        var offset = 0
+        while offset < length {
+            try Task.checkCancellation()
+            let want = min(Self.fileChunkSize, length - offset)
+            let part = try await readRemoteChunk(path: path, offset: offset, length: want)
+            if part.isEmpty { break }
+            result.append(part)
+            offset += part.count
+            if let progress, length > 0 { progress(min(1, Double(offset) / Double(length))) }
+            if part.count < want { break }
+        }
+        return result
+    }
+
+    /// 读取完整文件（受 maxTransferBytes 限制，用于图片预览与分享到本机）
+    func downloadRemoteFile(path: String, size: Int64,
+                            progress: ((Double) -> Void)? = nil) async throws -> Data {
+        if size > Self.maxTransferBytes {
+            throw UbusError(code: -11, message: "文件大小 \(Fmt.bytes(size)) 超过 \(Fmt.bytes(Self.maxTransferBytes))，App 内暂不传输，请用 SMB / 网页下载")
+        }
+        let limit = size > 0 ? Int(size) : Int(Self.maxTransferBytes)
+        return try await readRemotePrefix(path: path, length: limit, progress: progress)
+    }
+
+    /// 分块写入文件：先写入 `<path>.rp-upload`，全部完成后原子替换目标文件。
+    func writeRemoteFile(path: String, data: Data, progress: ((Double) -> Void)? = nil) async throws {
+        if Int64(data.count) > Self.maxTransferBytes {
+            throw UbusError(code: -11, message: "单个文件不能超过 \(Fmt.bytes(Self.maxTransferBytes))")
+        }
+        let pathHex = Self.hexString(path)
         do {
-            let raw = try await client.call("file", "read", ["path": path], reloginOnDenied: false)
-            if let dict = raw as? [String: Any], let data = dict["data"] as? String {
-                return data
+            if data.isEmpty {
+                _ = try await helperCall("fs_write", ["path_hex": pathHex, "mode": "start", "data": ""], timeout: 15)
+            } else {
+                var offset = 0
+                while offset < data.count {
+                    try Task.checkCancellation()
+                    let end = min(offset + Self.fileChunkSize, data.count)
+                    let part = data.subdata(in: offset..<end)
+                    _ = try await helperCall("fs_write",
+                                             ["path_hex": pathHex,
+                                              "mode": offset == 0 ? "start" : "append",
+                                              "data": Self.hexString(part)],
+                                             timeout: 15)
+                    offset = end
+                    if let progress { progress(Double(offset) / Double(data.count)) }
+                }
             }
-        } catch let error as UbusError where error.code == 4 || error.code == 5 {
-            throw UbusError(code: error.code, message: "文件不存在或无法读取")
+            _ = try await helperCall("fs_write", ["path_hex": pathHex, "mode": "finish"], timeout: 20)
+            if let progress { progress(1) }
         } catch {
-            // 错误 6：被路径 ACL 拒绝，交给路由助手再试
-        }
-
-        // 2. 路由助手 read
-        do {
-            return try await helperRead(path, using: client)
-        } catch let error as UbusError where error.code == 3 || error.code == 4 {
-            throw UbusError(code: 6, message: "当前固件限制通过 ubus 直接读取文件。请到「设置 → 路由助手」复制命令安装一次")
+            // 失败或取消：尽量清掉路由器上的临时文件
+            _ = try? await helperCall("fs_write", ["path_hex": pathHex, "mode": "abort"], timeout: 8)
+            throw error
         }
     }
 
-    private func helperRead(_ path: String, using client: UbusClient) async throws -> String {
-        let raw = try await client.call(RouterHelper.object, "read", ["path": path], reloginOnDenied: false)
-        guard let dict = raw as? [String: Any] else {
-            throw UbusError(code: -3, message: "助手返回格式异常")
-        }
-        if let data = dict["data"] as? String { return data }
-        let reason = dict.string("error")
-        switch reason {
-        case "not a regular file":
-            throw UbusError(code: 5, message: "只能读取普通文本文件")
-        case "invalid path":
-            throw UbusError(code: 2, message: "路径无效")
-        default:
-            throw UbusError(code: 5, message: reason.isEmpty ? "无法读取该文件（可能是二进制文件）" : "无法读取该文件（\(reason)）")
-        }
+    // MARK: 新建 / 重命名 / 删除
+
+    func createRemoteDirectory(_ path: String) async throws {
+        _ = try await helperCall("fs_mkdir", ["path_hex": Self.hexString(path)], timeout: 15)
     }
+
+    func renameRemotePath(from: String, to: String) async throws {
+        _ = try await helperCall("fs_rename",
+                                 ["from_hex": Self.hexString(from), "to_hex": Self.hexString(to)],
+                                 timeout: 45)
+    }
+
+    func deleteRemotePath(_ path: String) async throws {
+        // 目录可能包含大量文件，递归删除放宽超时
+        _ = try await helperCall("fs_delete", ["path_hex": Self.hexString(path)], timeout: 120)
+    }
+
+    // MARK: 旧通道（固件允许 file.read 时用于读取 /proc 等）
 
     private func readSmallFile(_ path: String, using client: UbusClient) async -> String? {
         guard let raw = try? await client.call("file", "read", ["path": path], reloginOnDenied: false),
