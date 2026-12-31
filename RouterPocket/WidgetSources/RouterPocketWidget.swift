@@ -1,14 +1,27 @@
 import WidgetKit
 import SwiftUI
+import AppIntents
+
+// MARK: - 小组件配置（编辑小组件时粘贴 App 里的配置码）
+
+struct SpeedWidgetConfig: WidgetConfigurationIntent {
+    static var title: LocalizedStringResource = "实时网速"
+    static var description = IntentDescription("在 RouterPocket「设置 → 桌面小组件」复制配置码，粘贴到下面即可让小组件直连路由器读取网速。免费 Apple ID 自签无法使用 App Group 时需要这样配置；使用付费证书安装且 App Group 可用时可以不填。")
+
+    @Parameter(title: "配置码")
+    var code: String?
+}
 
 // MARK: - 时间线
 
 struct SpeedEntry: TimelineEntry {
     let date: Date
     let snapshot: WidgetShared.Snapshot?
+    /// 直连失败 / 配置码无效时的提示（有缓存快照时与旧数据一起显示）
+    let errorText: String?
 }
 
-struct SpeedProvider: TimelineProvider {
+struct SpeedProvider: AppIntentTimelineProvider {
     func placeholder(in context: Context) -> SpeedEntry {
         let demo = WidgetShared.Snapshot(connected: true,
                                          hostname: "iStoreOS",
@@ -18,23 +31,41 @@ struct SpeedProvider: TimelineProvider {
                                          downHistory: [2.1, 3.4, 4.8, 4.2, 6.5, 8.1, 7.2, 9.6, 10.4, 11.8, 10.9, 12.4].map { $0 * 1024 * 1024 },
                                          upHistory: [0.3, 0.4, 0.6, 0.5, 0.7, 0.9, 0.8, 0.9, 1.0, 1.1, 1.0, 1.15].map { $0 * 1024 * 1024 },
                                          updatedAt: Date())
-        return SpeedEntry(date: Date(), snapshot: demo)
+        return SpeedEntry(date: Date(), snapshot: demo, errorText: nil)
     }
 
-    func getSnapshot(in context: Context, completion: @escaping (SpeedEntry) -> Void) {
-        if context.isPreview {
-            completion(placeholder(in: context))
-        } else {
-            completion(SpeedEntry(date: Date(), snapshot: WidgetShared.load()))
+    func snapshot(for configuration: SpeedWidgetConfig, in context: Context) async -> SpeedEntry {
+        if context.isPreview { return placeholder(in: context) }
+        if let config = parseConfig(configuration) {
+            return SpeedEntry(date: Date(), snapshot: WidgetSpeedFetcher.cachedSnapshot(config), errorText: nil)
         }
+        return SpeedEntry(date: Date(), snapshot: WidgetShared.load(), errorText: nil)
     }
 
-    func getTimeline(in context: Context, completion: @escaping (Timeline<SpeedEntry>) -> Void) {
-        let entry = SpeedEntry(date: Date(), snapshot: WidgetShared.load())
-        // WidgetKit 会按系统预算节流；App 在前台且已连接时会主动 reload（约每 8 秒一次），
-        // 这里的 60 秒只是 App 不在前台时的兜底刷新。
+    func timeline(for configuration: SpeedWidgetConfig, in context: Context) async -> Timeline<SpeedEntry> {
+        let entry: SpeedEntry
+        if let raw = configuration.code?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            if let config = WidgetRouterConfig.parse(code: raw) {
+                // 直连模式：小组件进程自己登录路由器读网卡计数（不依赖 App Group）
+                let result = await WidgetSpeedFetcher.fetch(config)
+                entry = SpeedEntry(date: Date(), snapshot: result.snapshot, errorText: result.error)
+            } else {
+                entry = SpeedEntry(date: Date(), snapshot: nil, errorText: "配置码无效，请到 App「设置 → 桌面小组件」重新复制")
+            }
+        } else if let shared = WidgetShared.load() {
+            // App Group 可用的安装方式：直接读主 App 写入的实时快照
+            entry = SpeedEntry(date: Date(), snapshot: shared, errorText: nil)
+        } else {
+            entry = SpeedEntry(date: Date(), snapshot: nil, errorText: nil)
+        }
+        // App 在前台时会主动 reloadTimelines（约每 8 秒），这里的 60 秒是 App 不在前台时的兜底
         let next = Date().addingTimeInterval(60)
-        completion(Timeline(entries: [entry], policy: .after(next)))
+        return Timeline(entries: [entry], policy: .after(next))
+    }
+
+    private func parseConfig(_ configuration: SpeedWidgetConfig) -> WidgetRouterConfig? {
+        guard let raw = configuration.code else { return nil }
+        return WidgetRouterConfig.parse(code: raw)
     }
 }
 
@@ -49,7 +80,9 @@ struct RouterPocketWidgets: WidgetBundle {
 
 struct SpeedWidget: Widget {
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: WidgetShared.kind, provider: SpeedProvider()) { entry in
+        AppIntentConfiguration(kind: WidgetShared.kind,
+                               intent: SpeedWidgetConfig.self,
+                               provider: SpeedProvider()) { entry in
             SpeedWidgetView(entry: entry)
         }
         .configurationDisplayName("实时网速")
@@ -116,13 +149,9 @@ struct SpeedWidgetView: View {
     var body: some View {
         if family == .accessoryRectangular {
             accessoryView
-        } else if #available(iOS 17.0, *) {
-            mainView
-                .containerBackground(for: .widget) { WTheme.bg }
         } else {
             mainView
-                .padding(12)
-                .background(WTheme.bg)
+                .containerBackground(for: .widget) { WTheme.bg }
         }
     }
 
@@ -133,6 +162,33 @@ struct SpeedWidgetView: View {
         } else {
             smallView
         }
+    }
+
+    /// 没有已连接快照时的标题
+    private var emptyTitle: String {
+        if entry.errorText != nil { return "连接失败" }
+        if entry.snapshot != nil { return "打开 App 连接" }
+        return "未配置路由器"
+    }
+
+    /// 没有已连接快照时的说明
+    private var emptyHint: String {
+        if let error = entry.errorText { return error }
+        if entry.snapshot != nil { return "连接路由器后显示实时网速" }
+        return "长按组件 → 编辑小组件，粘贴 App 设置里复制的配置码"
+    }
+
+    /// 底部状态：直连失败但有旧数据时显示错误，否则显示更新时间
+    private func footerText(_ snap: WidgetShared.Snapshot) -> String {
+        if let error = entry.errorText {
+            let time = wClockFormatter.string(from: snap.updatedAt)
+            return "\(time) 数据 · \(error)"
+        }
+        return wStamp(snap)
+    }
+
+    private func footerColor(_ snap: WidgetShared.Snapshot) -> Color {
+        entry.errorText == nil ? .white.opacity(0.4) : WTheme.blue.opacity(0.85)
     }
 
     private var smallView: some View {
@@ -163,19 +219,22 @@ struct SpeedWidgetView: View {
                     .stroke(WTheme.accent, style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
                     .frame(height: 16)
                     .padding(.top, 1)
-                Text(wStamp(snap))
-                    .font(.system(size: 9))
-                    .foregroundStyle(.white.opacity(0.4))
-                    .lineLimit(1)
+                Text(footerText(snap))
+                    .font(.system(size: 8.5))
+                    .foregroundStyle(footerColor(snap))
+                    .lineLimit(2)
             } else {
                 Spacer(minLength: 0)
-                Text("打开 App 连接")
+                Text(emptyTitle)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.8))
-                Text("连接路由器后显示实时网速")
-                    .font(.system(size: 10))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Text(emptyHint)
+                    .font(.system(size: 9.5))
                     .foregroundStyle(.white.opacity(0.45))
-                    .lineLimit(2)
+                    .lineLimit(4)
+                    .minimumScaleFactor(0.85)
                 Spacer(minLength: 0)
             }
         }
@@ -190,10 +249,10 @@ struct SpeedWidgetView: View {
                     VStack(alignment: .leading, spacing: 7) {
                         rateLine(icon: "arrow.down", color: WTheme.accent, title: "下载", value: wRate(snap.downRate), size: 22)
                         rateLine(icon: "arrow.up", color: WTheme.blue, title: "上传", value: wRate(snap.upRate), size: 17)
-                        Text(wStamp(snap))
+                        Text(footerText(snap))
                             .font(.system(size: 9))
-                            .foregroundStyle(.white.opacity(0.4))
-                            .lineLimit(1)
+                            .foregroundStyle(footerColor(snap))
+                            .lineLimit(2)
                     }
                     VStack(alignment: .trailing, spacing: 2) {
                         WSparkline(values: snap.downHistory)
@@ -208,12 +267,15 @@ struct SpeedWidgetView: View {
                 }
             } else {
                 Spacer(minLength: 0)
-                Text("未连接路由器")
+                Text(emptyTitle)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.8))
-                Text("打开 RouterPocket 连接后，小组件会显示实时网速")
+                    .lineLimit(1)
+                Text(emptyHint)
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.45))
+                    .lineLimit(3)
+                    .minimumScaleFactor(0.85)
                 Spacer(minLength: 0)
             }
         }
@@ -272,7 +334,7 @@ struct SpeedWidgetView: View {
                     Text(wRate(snap.upRate))
                 }
                 .font(.system(size: 13, weight: .medium, design: .rounded))
-                Text("\(snap.hostname.isEmpty ? "实时网速" : snap.hostname) · \(wClockFormatter.string(from: snap.updatedAt))")
+                Text("\(snap.hostname.isEmpty ? (snap.routerName.isEmpty ? "实时网速" : snap.routerName) : snap.hostname) · \(wClockFormatter.string(from: snap.updatedAt))")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -282,9 +344,11 @@ struct SpeedWidgetView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text("实时网速")
                     .font(.system(size: 13, weight: .semibold))
-                Text("打开 App 连接路由器")
+                    .lineLimit(1)
+                Text(entry.errorText ?? (entry.snapshot != nil ? "打开 App 连接路由器" : "编辑小组件粘贴配置码"))
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
+                    .lineLimit(2)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }

@@ -3,7 +3,7 @@ name: RouterPocket
 options:
   bundleIdPrefix: com.routerpocket
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "17.0"
   createIntermediateGroups: true
 
 settings:
@@ -14,7 +14,7 @@ targets:
   RouterPocket:
     type: application
     platform: iOS
-    deploymentTarget: "16.0"
+    deploymentTarget: "17.0"
     sources:
       - path: Sources
       - path: Shared
@@ -27,33 +27,34 @@ targets:
         PRODUCT_NAME: RouterPocket
         INFOPLIST_FILE: Info.plist
         GENERATE_INFOPLIST_FILE: NO
-        MARKETING_VERSION: "0.6.0"
-        CURRENT_PROJECT_VERSION: "6"
+        MARKETING_VERSION: "0.7.0"
+        CURRENT_PROJECT_VERSION: "7"
         TARGETED_DEVICE_FAMILY: "1"
-        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
         SWIFT_VERSION: "5.0"
         CODE_SIGN_ENTITLEMENTS: RouterPocket.entitlements
 
   RouterPocketWidget:
     type: app-extension
     platform: iOS
-    deploymentTarget: "16.0"
+    deploymentTarget: "17.0"
     sources:
       - path: WidgetSources
         excludes:
           - "Info.plist"
           - "*.entitlements"
       - path: Shared
+      - path: Sources/Networking/UbusClient.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.routerpocket.app.widget
         PRODUCT_NAME: RouterPocketWidget
         INFOPLIST_FILE: WidgetSources/Info.plist
         GENERATE_INFOPLIST_FILE: NO
-        MARKETING_VERSION: "0.6.0"
-        CURRENT_PROJECT_VERSION: "6"
+        MARKETING_VERSION: "0.7.0"
+        CURRENT_PROJECT_VERSION: "7"
         TARGETED_DEVICE_FAMILY: "1"
-        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
         SWIFT_VERSION: "5.0"
         SKIP_INSTALL: YES
         APPLICATION_EXTENSION_API_ONLY: YES

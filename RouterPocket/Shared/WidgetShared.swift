@@ -25,6 +25,12 @@ enum WidgetShared {
         UserDefaults(suiteName: appGroup)
     }
 
+    /// App Group 共享容器是否真的可用。免费 Apple ID 自签（Sideloadly 等）会剥离该权限，
+    /// 此时 `containerURL` 返回 nil，主 App 与小组件只能走「直连路由器」模式。
+    static var isAvailable: Bool {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup) != nil
+    }
+
     static func save(_ snapshot: Snapshot?) {
         guard let defaults = defaults() else { return }
         if let snapshot, let data = try? JSONEncoder().encode(snapshot) {

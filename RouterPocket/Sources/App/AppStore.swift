@@ -218,6 +218,9 @@ final class AppStore: ObservableObject {
             isLoadingServices = false
             isLoggedIn = true
             lastError = nil
+            // 连接成功立刻发布一次小组件快照并强制刷新时间线（直连模式的小组件也会借此重新取数）
+            lastWidgetReload = .distantPast
+            publishWidgetSnapshot()
             await refreshAll()
         } catch {
             client = nil
@@ -484,6 +487,29 @@ final class AppStore: ObservableObject {
     }
 
     // MARK: 桌面小组件快照（App Group 共享 UserDefaults；没权限时静默跳过）
+
+    /// 生成小组件「直连模式」配置码：`RP1.` + base64url(JSON)。
+    /// 免费 Apple ID 自签会剥离 App Group 权限，主 App 与小组件无法共享数据；
+    /// 在小组件「编辑小组件」里粘贴此码后，小组件进程会自己登录路由器读取网速。
+    func widgetConfigCode() -> String? {
+        guard let profile = activeProfile else { return nil }
+        var payload: [String: Any] = [
+            "v": 1,
+            "name": profile.name,
+            "host": profile.host,
+            "tls": profile.useTLS,
+            "selfSigned": profile.allowSelfSigned,
+            "user": profile.username,
+            "pass": password(for: profile)
+        ]
+        if let port = profile.port { payload["port"] = port }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else { return nil }
+        let b64 = data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return "RP1." + b64
+    }
 
     /// 把最新上下行速率与 24 点曲线写入共享存储，供「实时网速」小组件读取。
     /// App 在前台每 3 秒采样一次，但 WidgetKit 刷新按 8 秒节流。

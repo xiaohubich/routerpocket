@@ -12,7 +12,7 @@
 | 设备 | 读取 DHCP 租约 + 主机表，展示主机名 / IP / MAC / 在线状态；**点任意设备可自定义备注名**（如“客厅电视”，按 MAC 本地保存），支持按备注 / 主机名 / IP / MAC 搜索 | `luci-rpc getDHCPLeases` / `getHostHints`（回退 `/tmp/dhcp.leases`） |
 | 服务 | 列出 `/etc/init.d` 服务及运行、自启状态，可启动 / 停止 / 重启 / 开关自启（带二次确认）；读取失败时在页面显示原因与重试 | 路由助手 `services`（回退 `rc.list`，25 秒超时）、`rc.init` |
 | 流量明细 | 从概览页「实时流量」卡片进入：顶部显示上下行实时速率 + 双线迷你曲线（每 2 秒采样）；**接口流量**（各网口 / 网桥 / 无线 / VPN 的实时速率、累计收发、速率与连接状态）；**设备流量排行**（按当前速率排序，显示每个设备的上下行速率、活跃连接数、累计流量）；**活跃连接**（协议、本机 → 远端、状态、连接字节数，可看总共多少条连接 / conntrack 上限） | 路由助手 `traffic_detail`（`/proc/net/dev`、`/proc/net/nf_conntrack`、`/proc/net/arp`，并自动打开 `nf_conntrack_acct`） |
-| 桌面小组件 | **实时网速**：桌面小 / 中号小组件与锁屏矩形小组件，显示下载 / 上传速率、下载迷你曲线、路由器名称与更新时间；App 在前台每 3 秒采样并写入 App Group 快照（约 8 秒刷新一次时间线）；App 不在前台时显示最近一次快照与时间 | WidgetKit（`RouterPocketWidget` 扩展）、App Group `group.com.routerpocket.app` |
+| 桌面小组件 | **实时网速**：桌面小 / 中号小组件与锁屏矩形小组件，显示下载 / 上传速率、下载迷你曲线、路由器名称与更新时间。两种取数方式：① App Group 可用（付费证书 / TrollStore）时直接读 App 在前台每 3 秒写入的快照，约 8 秒刷新一次；② App Group 不可用（免费 Apple ID 自签会被剥离权限）时，在「设置 → 桌面小组件」复制配置码，长按小组件 → 编辑小组件粘贴后，小组件**自己登录路由器**读网卡计数并差分出速率（首次采样隔 1.2 秒连读两次，之后按更新间隔取数；App 在前台时也会触发刷新） | WidgetKit（`RouterPocketWidget` 扩展，`AppIntentConfiguration` 配置码参数）、App Group `group.com.routerpocket.app`（可选）、`luci-rpc getNetworkDevices` |
 | 文件 | **类 NAS 文件管理**：存储位置标签（根目录 + 各挂载盘及剩余空间）、面包屑路径、按名称 / 大小 / 时间排序、隐藏文件开关、当前目录筛选；新建文件夹、重命名、删除（带确认）、**从“文件”App 上传**（多选、进度、可取消）、**下载 / 分享到本机**；文本文件可预览并**在线编辑保存**，图片可预览，视频 / 音频 / 压缩包 / 二进制显示信息并可下载分享；右上角地球图标打开内嵌 LuCI 网页（尝试自动登录，可进 ttyd 终端） | 路由助手 `fs_mounts` / `fs_list` / `fs_read` / `fs_write` / `fs_mkdir` / `fs_rename` / `fs_delete`、`luci` 网页 |
 | 设置 | 多路由器配置、HTTPS 与自签证书开关、路由助手状态与安装命令（含文件管理是否就绪）、面容 ID / 触控 ID 解锁、断开连接 | Keychain、LocalAuthentication |
 
@@ -670,8 +670,8 @@ RouterPocket/
 ├─ project.yml                     # XcodeGen 工程描述（App + Widget 扩展两个 target）
 ├─ Info.plist                      # 入口、中文名、ATS 等
 ├─ RouterPocket.entitlements       # App Group（group.com.routerpocket.app）
-├─ Shared/WidgetShared.swift       # App 与小组件共享的快照结构与读写
-├─ WidgetSources/                  # WidgetKit 扩展「实时网速」（桌面小 / 中号 + 锁屏矩形）及其 Info.plist / entitlements
+├─ Shared/WidgetShared.swift       # App 与小组件共享的快照结构与读写、App Group 可用性检测
+├─ WidgetSources/                  # WidgetKit 扩展「实时网速」（桌面小 / 中号 + 锁屏矩形）：配置码直连取数（WidgetFetcher）、App Group 快照读取、Info.plist / entitlements
 └─ Sources/
    ├─ App/                         # RouterPocketApp、AppStore
    ├─ Models/Models.swift          # 路由配置、快照、设备、服务、挂载点、远程文件条目、流量明细采样
@@ -700,7 +700,7 @@ preview/ui-preview.html            # 五个界面的高保真样机（浏览器�
 | 打开 PPTX / Office 等文件提示 `Access denied` 或“读取文件失败” | v0.5.0 及更早版本在会话空闲 5 分钟过期后没有重登（uhttpd 返回 -32002 Access denied）；v0.6.0 已修复。同时 PPTX / DOCX / XLSX 等现在按二进制处理，不再尝试当文本读取 |
 | 流量明细提示「需要新版路由助手」 | 旧助手没有 `traffic_detail` 方法：到「设置 → 路由助手」重新复制安装命令覆盖执行一次，再回页面点「重新检测」 |
 | 流量明细里设备/连接流量为 0 或偏低 | 助手会自动打开 `nf_conntrack_acct`，但只对之后新建的连接生效；开启软件 / 硬件流量卸载时已卸载连接不再更新字节数，属内核限制。可看「接口流量」的实时速率做参考 |
-| 桌面小组件一直显示“打开 App 连接” | 先打开 App 并连接路由器，让 App 写入一次快照；仍不显示则说明安装方式没有保留 App Group 权限（免费个人证书 / 剥离 entitlements 的重签），需改用 TrollStore 或支持 App Groups 的证书重签；App 内流量明细不受影响 |
+| 桌面小组件一直显示“打开 App 连接” / “未配置路由器” | 免费 Apple ID 自签会剥离 App Group 权限（Apple 限制，付费账号才有），小组件读不到 App 的快照。v0.7.0 起改用「直连路由器」模式：到「设置 → 桌面小组件」点「复制小组件配置码」，长按桌面小组件 → 编辑小组件 → 把配置码粘贴到「配置码」并完成，等几秒即可显示；若显示“连接失败”，检查手机是否连在该路由器网络 / VPN，以及配置码是否对应可用的路由器。配置码含路由器账号密码（仅 base64 编码，不是加密），只保存在小组件本机存储中，请勿发给他人 |
 | 服务列表为空 / 未能读取服务列表 | 原生 `rc.list` 在 iStoreOS 上会逐个脚本 fork 执行 `running`，常超过 8 秒而超时（v0.2.0 的 8 秒超时即此原因）。v0.3.0 起改由路由助手 `services` 读取（几十毫秒）；旧版助手没有该方法，重新执行第 2 节安装命令并重启 rpcd 即可，页面会显示具体失败原因并可点「重新读取」 |
 | 流量不动 | `luci-rpc getNetworkDevices` 无统计字段且 `/proc/net/dev` 读取失败；安装路由助手后可改走助手读取 |
 | 设备全显示“未知设备” | 路由器没给出主机名（常见于手机、智能家居）；在设备页点该设备设置备注名即可，备注按 MAC 保存在手机本地，可随时修改或清除 |

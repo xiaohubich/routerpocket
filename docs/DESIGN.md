@@ -2,7 +2,7 @@
 
 ## 1. 背景与目标
 
-- **目标设备**：iPhone（iOS 16+），通过自签或 TrollStore 安装。
+- **目标设备**：iPhone（iOS 17+，小组件配置使用 AppIntents），通过自签或 TrollStore 安装。
 - **被管设备**：iStoreOS 22.03.7（x86 / baytrail，内核 5.10.221），另兼容 OpenWrt 21.02+。
 - **访问路径**：手机已连 WireGuard / Tailscale / 家庭 Wi-Fi，App 直接访问内网 IP，不做公网穿透、不经过任何云。
 - **不做什么**：不做远程穿透服务、不做公开分享、不在手机上保存明文密码。
@@ -101,10 +101,12 @@ flowchart LR
   - 助手侧：`traffic_detail` 读取 `/proc/net/dev`、`/proc/net/nf_conntrack`、`/proc/net/arp`；若 `/proc/sys/net/netfilter/nf_conntrack_acct` 为 0 会写入 1（只对之后的新连接生效；内核不支持则忽略），返回 `acct` 标志，未开启时页面提示只能看连接列表。
   - 已知限制：开启软件 / 硬件流量卸载后已卸载连接不再更新 conntrack 字节，设备排行会偏低；连接关闭后其累计字节从排行中消失（速率按增量计算不受影响）。
 - **桌面小组件**（`WidgetSources/RouterPocketWidget.swift`，独立扩展 target `RouterPocketWidget`）：
-  - 支持 `.systemSmall`、`.systemMedium` 与锁屏 `.accessoryRectangular`；标题显示路由器配置名（或主机名），下载 / 上传速率、下载迷你曲线、更新时间；无快照时显示“打开 App 连接”。
-  - 数据流：App 的 `refreshTraffic()` 每次采样后把 `WidgetShared.Snapshot`（连接状态、主机名、配置名、上下行速率、最近 24 点曲线、时间）写入 App Group `group.com.routerpocket.app` 的共享 UserDefaults（`Shared/WidgetShared.swift`，App 与扩展共同编译），并以 8 秒节流调用 `WidgetCenter.reloadTimelines`；断开连接时写入 `connected=false` 快照。
-  - 时间线策略：`getTimeline` 返回当前快照并请求 60 秒后刷新，实际刷新频率由系统预算决定；真正“实时”只在 App 前台运行时（约 8 秒一次）。快照只包含速率 / 主机名，不含密码、会话或设备明细。
-  - 签名注意：App 与扩展各带 `com.apple.security.application-groups` entitlement。未签名 IPA 需要签名工具保留 App Group 权限（TrollStore / 带 App Groups 能力的证书）；若签名方式剥离了该权限，小组件仍可添加但只能显示“打开 App 连接”占位。
+  - 支持 `.systemSmall`、`.systemMedium` 与锁屏 `.accessoryRectangular`；标题显示路由器配置名（或主机名），下载 / 上传速率、下载迷你曲线、更新时间；未配置 / 未连接 / 连接失败分别显示对应提示。
+  - 小组件使用 `AppIntentConfiguration`（`SpeedWidgetConfig`，单个可选 `String` 参数「配置码」），用户长按小组件 → 编辑小组件即可粘贴配置码。
+  - **取数路径 A（App Group 可用）**：App 的 `refreshTraffic()` 每次采样后把 `WidgetShared.Snapshot`（连接状态、主机名、配置名、上下行速率、最近 24 点曲线、时间）写入 App Group `group.com.routerpocket.app` 的共享 UserDefaults（`Shared/WidgetShared.swift`，App 与扩展共同编译），并以 8 秒节流调用 `WidgetCenter.reloadTimelines`；连接成功时立即写一次并强制 reload；断开连接时写入 `connected=false` 快照。`WidgetShared.isAvailable` 用 `containerURL(forSecurityApplicationGroupIdentifier:)` 判断权限是否真的生效。
+  - **取数路径 B（直连路由器，默认兜底）**：免费 Apple ID 自签（Sideloadly / AltStore / SideStore / ESign 免费证书等）会被 Apple 剥离 `com.apple.security.application-groups`，容器 URL 返回 nil，App 与小组件无法共享数据。此时主 App「设置 → 桌面小组件」生成配置码 `RP1.` + base64url(JSON `{v,name,host,port,tls,selfSigned,user,pass}`)，小组件 `WidgetSpeedFetcher` 解析后用共享的 `UbusClient` 直接登录路由器 `/ubus`，调用 `luci-rpc.getNetworkDevices`，按与 App 相同的物理网卡过滤规则累加 `rx_bytes/tx_bytes`，与上一次计数差分出速率（无近期缓存时隔 1.2 秒连采两次，首次即得真实速率）；采样缓存（计数、速率、24 点曲线）存于扩展自己的 `UserDefaults`。配置码由 WidgetKit 保存在扩展容器，不写日志、不外传；仅为 base64 编码而非加密，需在文档中提示不要外传。
+  - 时间线策略：`timeline(for:in:)` 在配置码存在时走路径 B，否则走路径 A，请求 60 秒后刷新，实际刷新频率由系统预算决定；App 在前台时约每 8 秒 `reloadTimelines` 一次（两种路径都会重新取数）。
+  - 兼容性：扩展 `Info.plist` 增加 `NSAppTransportSecurity.NSAllowsArbitraryLoads`（访问局域网 HTTP `/ubus`）与 `NSLocalNetworkUsageDescription`；扩展 target 额外编译 `Sources/Networking/UbusClient.swift`；部署目标升至 iOS 17.0（`AppIntentConfiguration` 要求）。
 
 ### 4.5 路由助手（routerpocket）协议与安装
 
@@ -142,7 +144,7 @@ OpenWrt 22.03 的 rpcd 对 `file` 插件做了两层白名单：ubus 方法层�
 | 误操作断网 | 重启 / 停止 / 重启服务全部二次确认并说明影响 |
 | 文件误删 / 误改 | 删除前二次确认并说明目录将递归删除；助手拒绝操作根级目录与挂载点；重命名不覆盖同名文件；写入先落到 `.rp-upload` 再原子替换，避免半截文件 |
 | 路径注入 | 路径以 UTF-8 十六进制传入（`path_hex` 等），助手在 shell 中始终加引号使用；拒绝 `..` / `.` 路径段与相对路径；不支持含换行的文件名 |
-| 小组件泄露信息 | 共享存储只写速率、主机名、配置名与曲线，不写密码 / 会话 / 设备列表；断开连接即写入未连接快照 |
+| 小组件泄露信息 | 路径 A 共享存储只写速率、主机名、配置名与曲线，不写密码 / 会话 / 设备列表；断开连接即写入未连接快照。路径 B 的配置码含路由器地址与账号密码（base64 仅编码，非加密），只存在小组件本机容器里，App 界面提示勿外传 |
 | 大文件拖垮会话 | 单文件上限 64 MB；上传 24 KB/块（15 秒超时，可取消并清理临时文件）；下载 256 KB/块、4 路并发、每块 30 秒超时，响应大小受 ubus 1 MB 消息上限约束 |
 | 旁人翻手机 | 可选面容 ID，后台即锁定；生物识别失败不回退到密码 |
 | 网页会话残留 | WKWebView 使用 `nonPersistent()` 数据存储，关闭即清 Cookie |

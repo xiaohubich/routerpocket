@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct SettingsView: View {
     @EnvironmentObject var store: AppStore
@@ -6,6 +7,7 @@ struct SettingsView: View {
     @State private var showNew = false
     @State private var showDisconnectConfirm = false
     @State private var showHelperSheet = false
+    @State private var widgetCodeCopied = false
 
     var body: some View {
         NavigationStack {
@@ -64,6 +66,10 @@ struct SettingsView: View {
                         helperCard
                     }
 
+                    section("桌面小组件") {
+                        widgetCard
+                    }
+
                     section("连接") {
                         VStack(spacing: 12) {
                             Button {
@@ -87,10 +93,10 @@ struct SettingsView: View {
 
                     section("关于") {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("RouterPocket 0.6.0")
+                            Text("RouterPocket 0.7.0")
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(.white)
-                            Text("OpenWrt / iStoreOS 局域网控制台 · iOS 16+ · 通过 /ubus 与 rpcd 通信，不依赖云端")
+                            Text("OpenWrt / iStoreOS 局域网控制台 · iOS 17+ · 通过 /ubus 与 rpcd 通信，不依赖云端")
                                 .font(.system(size: 11))
                                 .foregroundStyle(Theme.textTertiary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -151,6 +157,50 @@ struct SettingsView: View {
         }
         .padding(14)
         .card()
+    }
+
+    private var widgetCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: WidgetShared.isAvailable ? "checkmark.seal.fill" : "info.circle.fill")
+                    .font(.system(size: 15))
+                    .foregroundStyle(WidgetShared.isAvailable ? Theme.accent : Theme.blue)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(WidgetShared.isAvailable ? "App Group 可用" : "直连路由器模式（无需 App Group）")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.white)
+                    Text(widgetInfoText)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.textTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            HStack(spacing: 10) {
+                miniButton("复制小组件配置码") {
+                    if let code = store.widgetConfigCode() {
+                        UIPasteboard.general.string = code
+                        widgetCodeCopied = true
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            if widgetCodeCopied {
+                Text("已复制「\(store.activeProfile?.name ?? "")」的配置码：长按桌面小组件 → 编辑小组件 → 粘贴到「配置码」并完成，等几秒即可刷新。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.accent)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(14)
+        .card()
+    }
+
+    private var widgetInfoText: String {
+        if WidgetShared.isAvailable {
+            return "桌面「实时网速」小组件会直接读取 App 写入的实时快照：打开 App 连接路由器后，桌面与锁屏小组件会自动显示上下行速率；App 不在前台时显示最近一次快照与时间。"
+        }
+        return "当前安装方式（如免费 Apple ID 自签）会剥离 App Group 权限，小组件读不到 App 的数据。点下方按钮复制配置码，然后长按桌面小组件 → 编辑小组件 → 粘贴到「配置码」，小组件会自己登录路由器读取网速（配置码含路由器账号密码，只保存在小组件的本机存储里，请勿外传）。"
     }
 
     private var helperInstalled: Bool {
