@@ -541,9 +541,9 @@ echo "RouterPocket helper installed"
 
 ### 3. 在 Windows 上编译出 IPA
 
-> **本次已构建完成**：产物在工作区 `dist/RouterPocket-unsigned.ipa`（另存 `dist/RouterPocket-unsigned-0.3.0.ipa`；v0.3.0 build 3，arm64，iOS 16.0+，无签名）。对应 GitHub Actions run `52972983619`（私有仓库 `xiaohubich/routerpocket`，提交 `3dad6bf`）。如需重新构建，按下面步骤即可。
+> **本次已构建完成**：产物在工作区 `dist/RouterPocket-unsigned.ipa`（另存 `dist/RouterPocket-unsigned-0.4.0.ipa`；v0.4.0 build 4，arm64，iOS 16.0+，无签名）。对应 GitHub Actions run `52975878078`（私有仓库 `xiaohubich/routerpocket`，提交 `84f5a9b`）。如需重新构建，按下面步骤即可。
 
-> **从 v0.2.0 升级**：服务列表改由路由助手 `services` 读取，旧版助手没有该方法，请重新执行第 2 节的安装命令（命令已更新，可直接复制覆盖）；设备备注名保存在本机，升级后保留。
+> **从 v0.3.0 升级**：文件管理依赖路由助手新增的 `fs_mounts / fs_list / fs_read / fs_write / fs_mkdir / fs_rename / fs_delete`，旧版助手没有这些方法，请重新执行第 2 节的安装命令覆盖一次（`/etc/init.d/rpcd restart` 会自动重启）；设备备注名等本机数据升级后保留。
 
 1. 把整个仓库推到你自己的 GitHub 私有仓库（`git init && git add . && git commit -m "init" && git push`）。
 2. 打开仓库的 **Actions → Build unsigned IPA → Run workflow**。
