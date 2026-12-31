@@ -621,7 +621,13 @@ echo "RouterPocket helper installed"
 
 ### 3. 在 Windows 上编译出 IPA
 
-> **本次已构建完成**：产物在工作区 `dist/RouterPocket-unsigned.ipa`（另存 `dist/RouterPocket-unsigned-0.5.0.ipa`；v0.5.0 build 5，arm64，iOS 16.0+，无签名）。对应 GitHub Actions run `52979096736`（私有仓库 `xiaohubich/routerpocket`，提交 `f0a72e5`）。如需重新构建，按下面步骤即可。
+> **本次已构建完成**：产物在工作区 `dist/RouterPocket-unsigned.ipa`（另存 `dist/RouterPocket-unsigned-0.6.0.ipa`；v0.6.0 build 6，arm64，iOS 16.0+，无签名，内含 `PlugIns/RouterPocketWidget.appex`）。对应 GitHub Actions run `52985473918`（仓库 `xiaohubich/routerpocket`，提交 `6e04f08`）。如需重新构建，按下面步骤即可。
+
+> **从 v0.5.0 升级（流量明细 + 桌面网速小组件）**：
+> 1. **务必重新执行第 2 节安装命令覆盖助手**：流量明细依赖新增的 `traffic_detail` 方法；旧助手（0.5.0 及更早）打开流量明细会提示“需要新版路由助手”。
+> 2. **修复会话过期报 `Access denied`**：之前会话空闲 5 分钟过期后，uhttpd 返回 -32002（Access denied）而 App 没有重登；v0.6.0 对错误 6 与 -32002 都会静默重登重试一次（`luci-rpc`、路由助手调用均生效），PPTX / Office 文件也直接按二进制处理不再误读。
+> 3. **添加桌面小组件**：长按桌面空白处 → 添加小组件 → 搜索「实时网速」（或锁屏编辑 → 添加「实时网速」矩形组件）。先打开 RouterPocket 连接路由器，组件才会显示实时速率；App 在前台时约 8 秒刷新一次时间线，不在前台时显示最近一次快照与时间，系统约每分钟兜底刷新。
+> 4. **小组件显示“打开 App 连接”**：说明 App Group（`group.com.routerpocket.app`）没有生效。本 IPA 未签名，App 与扩展都写了 App Groups entitlement，需要用保留该权限的签名方式（TrollStore 或支持 App Groups 的证书）安装；免费个人证书 / 剥离 entitlements 的重签工具无法共享数据，但 App 内流量明细不受影响。
 
 > **从 v0.4.0 升级（速度与分享修复）**：v0.5.0 把文件读取从“每块 24 KB 串行”改为“256 KB、最多 4 路并行”，并把助手 `fs_read` 单块上限从 64 KB 提到 384 KB；同时修复了点击“分享 / 保存到本机”出现空白页的问题。**请重新执行第 2 节的安装命令覆盖一次助手**（App 会通过 `fs_list` 的 `max_read` 自动兼容旧 0.4.0 助手，但不重装只能按 64 KB 慢速读取）；设备备注名等本机数据升级后保留。
 >
@@ -661,14 +667,17 @@ echo "RouterPocket helper installed"
 
 ```
 RouterPocket/
-├─ project.yml                     # XcodeGen 工程描述
+├─ project.yml                     # XcodeGen 工程描述（App + Widget 扩展两个 target）
 ├─ Info.plist                      # 入口、中文名、ATS 等
+├─ RouterPocket.entitlements       # App Group（group.com.routerpocket.app）
+├─ Shared/WidgetShared.swift       # App 与小组件共享的快照结构与读写
+├─ WidgetSources/                  # WidgetKit 扩展「实时网速」（桌面小 / 中号 + 锁屏矩形）及其 Info.plist / entitlements
 └─ Sources/
    ├─ App/                         # RouterPocketApp、AppStore
-   ├─ Models/Models.swift          # 路由配置、快照、设备、服务、挂载点、远程文件条目
+   ├─ Models/Models.swift          # 路由配置、快照、设备、服务、挂载点、远程文件条目、流量明细采样
    ├─ Networking/                  # UbusClient（JSON-RPC + 自签证书 + 自动重登）、KeychainStore、RouterHelper（助手安装命令）
    ├─ Design/                      # 主题色、卡片 / 进度条 / 迷你曲线组件
-   └─ Features/                    # Root、Connect、Dashboard、Devices、Services、Files（文件管理 + 预览 / 编辑）、Web、Settings
+   └─ Features/                    # Root、Connect、Dashboard、Devices、Services、Traffic（流量明细）、Files（文件管理 + 预览 / 编辑）、Web、Settings
 .github/workflows/build-ipa.yml    # 免费 macOS runner 编译未签名 IPA
 docs/DESIGN.md                     # 架构、接口映射、数据流、限制
 preview/ui-preview.html            # 五个界面的高保真样机（浏览器打开即可看）
@@ -688,6 +697,10 @@ preview/ui-preview.html            # 五个界面的高保真样机（浏览器�
 | 上传 / 下载提示超过 64 MB | 为避免 ubus 分块传输耗时过长，App 内单个文件上限 64 MB（文本预览上限 400 KB、图片预览上限 16 MB）；更大的视频 / 镜像请用 SMB、DLNA 或 iStoreOS 网页文件管理 |
 | 删除 / 重命名提示“不能操作系统根目录或挂载点” | 助手的安全保护：不允许删除 / 移动 `/bin`、`/etc` 这类根级目录，也不允许删除挂载点本身（如 `/mnt/sata1_4`）；可在其内部继续操作文件与子文件夹 |
 | 文件页显示「路由器缺少 hexdump 工具」 | 文件内容以十六进制分块传输，依赖 busybox 默认自带的 `hexdump`；极简固件若裁掉了它，可在路由器上 `opkg install busybox` 或改用 SSH / SMB |
+| 打开 PPTX / Office 等文件提示 `Access denied` 或“读取文件失败” | v0.5.0 及更早版本在会话空闲 5 分钟过期后没有重登（uhttpd 返回 -32002 Access denied）；v0.6.0 已修复。同时 PPTX / DOCX / XLSX 等现在按二进制处理，不再尝试当文本读取 |
+| 流量明细提示「需要新版路由助手」 | 旧助手没有 `traffic_detail` 方法：到「设置 → 路由助手」重新复制安装命令覆盖执行一次，再回页面点「重新检测」 |
+| 流量明细里设备/连接流量为 0 或偏低 | 助手会自动打开 `nf_conntrack_acct`，但只对之后新建的连接生效；开启软件 / 硬件流量卸载时已卸载连接不再更新字节数，属内核限制。可看「接口流量」的实时速率做参考 |
+| 桌面小组件一直显示“打开 App 连接” | 先打开 App 并连接路由器，让 App 写入一次快照；仍不显示则说明安装方式没有保留 App Group 权限（免费个人证书 / 剥离 entitlements 的重签），需改用 TrollStore 或支持 App Groups 的证书重签；App 内流量明细不受影响 |
 | 服务列表为空 / 未能读取服务列表 | 原生 `rc.list` 在 iStoreOS 上会逐个脚本 fork 执行 `running`，常超过 8 秒而超时（v0.2.0 的 8 秒超时即此原因）。v0.3.0 起改由路由助手 `services` 读取（几十毫秒）；旧版助手没有该方法，重新执行第 2 节安装命令并重启 rpcd 即可，页面会显示具体失败原因并可点「重新读取」 |
 | 流量不动 | `luci-rpc getNetworkDevices` 无统计字段且 `/proc/net/dev` 读取失败；安装路由助手后可改走助手读取 |
 | 设备全显示“未知设备” | 路由器没给出主机名（常见于手机、智能家居）；在设备页点该设备设置备注名即可，备注按 MAC 保存在手机本地，可随时修改或清除 |
