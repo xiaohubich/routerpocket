@@ -7,3 +7,4 @@ dist/
 build/
 *.ipa
 Payload/
+.logs/
