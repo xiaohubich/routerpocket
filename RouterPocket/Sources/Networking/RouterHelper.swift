@@ -12,8 +12,8 @@ import Foundation
 /// - `services`     一次扫描 /etc/init.d、/etc/rc.d 与 procd 服务表，返回全部服务的运行/自启状态
 ///   （原生 `rc.list` 会为每个脚本 fork 一次 `running`，iStoreOS 上常超过 8 秒导致超时）
 /// - `fs_mounts`    解析 `df -kP`，返回可用存储挂载点与容量
-/// - `fs_list`      列出目录（`ls -lanA` 一次解析名称 / 类型 / 大小 / 修改时间）
-/// - `fs_read`      按偏移分块读取文件，返回十六进制（单块最大 64 KB，App 用 24 KB）
+/// - `fs_list`      列出目录（`ls -lanA` 一次解析名称 / 类型 / 大小 / 修改时间），并附带 `max_read` 声明单次读取上限
+/// - `fs_read`      按偏移分块读取文件，返回十六进制（单块最大 384 KB；响应 1 MB 上限内，App 用 256 KB 并行读）
 /// - `fs_write`     分块写入：start / append / finish / abort，先写 `<path>.rp-upload` 再原子替换
 /// - `fs_mkdir` / `fs_rename` / `fs_delete`  新建文件夹、重命名、递归删除（保护根级目录与挂载点）
 ///
@@ -274,7 +274,8 @@ enum RouterHelper {
             sign = (substr(tz, 1, 1) == "-") ? -1 : 1
             tzoff = sign * ((substr(tz, 2, 2) + 0) * 3600 + (substr(tz, 4, 2) + 0) * 60)
             first = 1
-            printf "{\"entries\":["
+            # max_read: fs_read 单次最多返回的原始字节数（App 据此决定分块大小，兼容旧版助手）
+            printf "{\"max_read\":393216,\"entries\":["
         }
         {
             line = $0
@@ -360,8 +361,9 @@ enum RouterHelper {
             *) echo '{"error":"invalid path"}'; return 0 ;;
         esac
         [ -n "$off" ] || off=0
-        [ -n "$len" ] || len=24576
-        [ "$len" -gt 65536 ] && len=65536
+        [ -n "$len" ] || len=262144
+        # 响应是 JSON + 十六进制（2 倍体积），受 ubus 1 MB 消息上限约束：384 KB → 768 KB 十六进制
+        [ "$len" -gt 393216 ] && len=393216
         [ "$len" -lt 1 ] && len=1
         if [ -d "$path" ]; then echo '{"error":"is a directory"}'; return 0; fi
         [ -f "$path" ] || { echo '{"error":"not found"}'; return 0; }

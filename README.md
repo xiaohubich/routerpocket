@@ -30,12 +30,12 @@ OpenWrt 22.03（含 iStoreOS 22.03.7）的 `rpcd` 对 `file` 插件采用**路�
 | `read` | 读取文本文件（≤128 KB，JSON 转义；供配置文件查看回退） |
 | `services` | 一次扫描 `/etc/init.d`、`/etc/rc.d` 与 procd 服务表，返回全部服务的运行 / 自启状态（原生 `rc.list` 会逐个脚本 fork，iStoreOS 上常超过 8 秒导致超时） |
 | `fs_mounts` | 解析 `df -kP`，返回根目录与各挂载盘（如 `sata1_4`）的容量 / 已用 / 可用 |
-| `fs_list` | 一次 `ls -lanA` 解析目录项：名称、类型（文件夹 / 文件 / 链接）、大小、修改时间 |
-| `fs_read` | 按偏移分块读取（App 每块 24 KB，返回十六进制），二进制安全，用于预览 / 下载 / 分享 |
+| `fs_list` | 一次 `ls -lanA` 解析目录项：名称、类型（文件夹 / 文件 / 链接）、大小、修改时间；附带 `max_read` 告知 App 单次读取上限 |
+| `fs_read` | 按偏移分块读取（单次上限 384 KB，返回十六进制；App 每块 256 KB、最多 4 路并行），二进制安全，用于预览 / 下载 / 分享 |
 | `fs_write` | 分块写入到 `<path>.rp-upload`，全部成功后原子替换目标文件；`abort` 可清理残留 |
 | `fs_mkdir` / `fs_rename` / `fs_delete` | 新建文件夹、重命名、递归删除；拒绝操作根级系统目录、挂载点与含 `..` 的路径 |
 
-脚本由 rpcd 作为普通插件加载（脚本类方法不走 `file` 的路径白名单），同时附带一个 ACL 声明文件便于审计。**安装一次即可，重启/升级保留**（升级固件若清空 `/usr/libexec` 需重装）。App 在「设置 → 路由助手」里提供复制命令和“重新检测”。**文件管理需要 v0.4.0 起的新版助手**（带 `fs_*` 方法）；从旧版升级时重新复制执行一次安装命令即可，脚本会整体覆盖旧文件并重启 rpcd。
+脚本由 rpcd 作为普通插件加载（脚本类方法不走 `file` 的路径白名单），同时附带一个 ACL 声明文件便于审计。**安装一次即可，重启/升级保留**（升级固件若清空 `/usr/libexec` 需重装）。App 在「设置 → 路由助手」里提供复制命令和“重新检测”。**文件管理需要 v0.4.0 起的新版助手**（带 `fs_*` 方法）；从旧版升级时重新复制执行一次安装命令即可，脚本会整体覆盖旧文件并重启 rpcd。**v0.5.0 起 `fs_read` 单次上限由 64 KB 提升到 384 KB**以加快浏览、打开图片和下载：App 会按助手声明的 `max_read` 自动兼容旧版 0.4.0 助手（仍可用，只是按 64 KB 读取、慢一些），重新执行一次安装命令即可提速。分享面板由 UIKit 直接弹出（不再嵌套 SwiftUI sheet），修复了 v0.4.0 点击“分享 / 保存到本机”出现空白页的问题。
 
 ## 安全设计
 
@@ -313,7 +313,8 @@ rp_fs_list() {
         sign = (substr(tz, 1, 1) == "-") ? -1 : 1
         tzoff = sign * ((substr(tz, 2, 2) + 0) * 3600 + (substr(tz, 4, 2) + 0) * 60)
         first = 1
-        printf "{\"entries\":["
+        # max_read: fs_read 单次最多返回的原始字节数（App 据此决定分块大小，兼容旧版助手）
+        printf "{\"max_read\":393216,\"entries\":["
     }
     {
         line = $0
@@ -399,8 +400,9 @@ rp_fs_read() {
         *) echo '{"error":"invalid path"}'; return 0 ;;
     esac
     [ -n "$off" ] || off=0
-    [ -n "$len" ] || len=24576
-    [ "$len" -gt 65536 ] && len=65536
+    [ -n "$len" ] || len=262144
+    # 响应是 JSON + 十六进制（2 倍体积），受 ubus 1 MB 消息上限约束：384 KB → 768 KB 十六进制
+    [ "$len" -gt 393216 ] && len=393216
     [ "$len" -lt 1 ] && len=1
     if [ -d "$path" ]; then echo '{"error":"is a directory"}'; return 0; fi
     [ -f "$path" ] || { echo '{"error":"not found"}'; return 0; }

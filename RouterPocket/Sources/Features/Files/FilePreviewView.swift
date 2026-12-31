@@ -26,8 +26,6 @@ struct FilePreviewView: View {
     @State private var saving = false
     @State private var busyText: String?
     @State private var progress: Double = 0
-    @State private var showShare = false
-    @State private var shareURL: URL?
     @State private var showRename = false
     @State private var renameText = ""
     @State private var showDeleteConfirm = false
@@ -58,11 +56,6 @@ struct FilePreviewView: View {
             }
             .task {
                 await load()
-            }
-            .sheet(isPresented: $showShare) {
-                if let shareURL {
-                    ActivityView(items: [shareURL])
-                }
             }
             .alert("重命名", isPresented: $showRename) {
                 TextField("新名称", text: $renameText)
@@ -179,7 +172,7 @@ struct FilePreviewView: View {
 
         // 文本或未知扩展名：读取前缀后按内容判断是否为 UTF-8 文本
         do {
-            let data = try await store.readRemotePrefix(path: entry.path, length: textLimit)
+            let data = try await store.readRemotePrefix(path: entry.path, length: textLimit, totalBytes: entry.size)
             if let str = String(data: data, encoding: .utf8), !data.contains(0) {
                 text = str
                 savedText = str
@@ -561,11 +554,14 @@ struct FilePreviewView: View {
         do {
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent("RouterPocketShare", isDirectory: true)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            // 清掉上一次分享留下的临时副本，避免旧的同名文件占用空间
+            if let old = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for url in old { try? FileManager.default.removeItem(at: url) }
+            }
             let safeName = name.replacingOccurrences(of: "/", with: "_")
             let url = dir.appendingPathComponent(safeName.isEmpty ? "file" : safeName)
             try data.write(to: url, options: .atomic)
-            shareURL = url
-            showShare = true
+            SharePresenter.present(items: [url])
         } catch {
             errorText = "准备分享文件失败：\(error.localizedDescription)"
         }
@@ -605,12 +601,35 @@ struct FilePreviewView: View {
 
 // MARK: - 系统分享面板
 
-struct ActivityView: UIViewControllerRepresentable {
-    let items: [Any]
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
+/// 直接从当前最上层的 UIViewController 弹出系统分享面板。
+/// 之前放在 SwiftUI 的 .sheet 里嵌套呈现，UIActivityViewController 在 iOS 16+ 上
+/// 会显示成一张空白页（尤其是从预览页这个 sheet 里再弹 sheet 时）。
+@MainActor
+enum SharePresenter {
+    static func present(items: [Any]) {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        guard let window = scene?.windows.first(where: { $0.isKeyWindow }) ?? scene?.windows.first else { return }
+        var host = window.rootViewController
+        while let presented = host?.presentedViewController, !presented.isBeingDismissed {
+            host = presented
+        }
+        guard let top = host else { return }
+        let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        if let popover = controller.popoverPresentationController {
+            popover.sourceView = top.view
+            popover.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.midY, width: 0, height: 0)
+            popover.permittedArrowDirections = []
+        }
+        Task { @MainActor in
+            // 从菜单触发时菜单收起有一小段动画；若宿主正在收起旧弹层，稍等再试，避免 present 被系统忽略而没有界面
+            for attempt in 0..<5 {
+                try? await Task.sleep(nanoseconds: attempt == 0 ? 80_000_000 : 150_000_000)
+                if top.presentedViewController == nil {
+                    top.present(controller, animated: true)
+                    return
+                }
+            }
+        }
     }
-
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

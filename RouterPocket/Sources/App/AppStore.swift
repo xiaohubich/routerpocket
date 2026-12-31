@@ -54,11 +54,20 @@ final class AppStore: ObservableObject {
     /// CPU 使用率不可用：固件禁止读 /proc/stat 且未安装路由助手
     @Published var cpuUnavailable = false
 
-    /// 文件传输分块大小（原始字节）。16 进制编码后 48 KB，加上 JSON 外壳仍低于
+    /// 上传分块大小（原始字节）。16 进制编码后 48 KB，加上 JSON 外壳仍低于
     /// uhttpd / ubus 的 64 KB 单次请求限制。
     static let fileChunkSize = 24576
+    /// 下载分块大小（原始字节）。读取请求体很小，不受 64 KB 请求限制；响应受 ubus 1 MB 消息上限约束，
+    /// 256 KB → 512 KB 十六进制，安全落在 1 MB 内（助手脚本 fs_read 自身上限 384 KB）。
+    static let readChunkSize = 256 * 1024
+    /// 同时进行的读取请求数：rpcd 脚本调用是异步执行的，多路并行能明显缩短大文件总耗时
+    static let maxReadConcurrency = 4
     /// 单个文件在 App 内上传 / 下载 / 分享的大小上限
     static let maxTransferBytes: Int64 = 64 * 1024 * 1024
+
+    /// 路由助手 fs_read 单次最多返回的字节数（由 fs_list 的 max_read 字段告知）。
+    /// 旧版助手没有该字段，按 64 KB 处理；新助手为 384 KB。
+    private var fileReadChunkLimit = 65536
 
     private var client: UbusClient?
     private var lastTrafficSample: (rx: Int64, tx: Int64, at: Date)?
@@ -198,6 +207,7 @@ final class AppStore: ObservableObject {
             historyTX = []
             helperStatus = .unknown
             fileHelperReady = false
+            fileReadChunkLimit = 65536
             cpuSource = .probing
             cpuUnavailable = false
             services = []
@@ -235,6 +245,7 @@ final class AppStore: ObservableObject {
         lastError = nil
         helperStatus = .unknown
         fileHelperReady = false
+        fileReadChunkLimit = 65536
         cpuSource = .probing
         cpuUnavailable = false
     }
@@ -888,6 +899,11 @@ final class AppStore: ObservableObject {
 
     func listRemoteDirectory(_ path: String) async throws -> [RemoteEntry] {
         let dict = try await helperCall("fs_list", ["path_hex": Self.hexString(path)], timeout: 25)
+        let limit = dict.int64("max_read")
+        if limit > 0 {
+            // 助手声明的单次读取上限：新助手 384 KB，旧助手没有该字段（保持 64 KB）
+            fileReadChunkLimit = Int(min(limit, Int64(Self.readChunkSize)))
+        }
         let arr = dict["entries"] as? [[String: Any]] ?? []
         return arr.compactMap { e -> RemoteEntry? in
             let name = e.string("name")
@@ -911,7 +927,7 @@ final class AppStore: ObservableObject {
     func readRemoteChunk(path: String, offset: Int, length: Int) async throws -> Data {
         let dict = try await helperCall("fs_read",
                                         ["path_hex": Self.hexString(path), "offset": offset, "length": length],
-                                        timeout: 15)
+                                        timeout: 30)
         guard let hex = dict["hex"] as? String else { return Data() }
         guard let data = Self.data(fromHex: hex) else {
             throw UbusError(code: -5, message: "文件数据校验失败，请重试")
@@ -919,20 +935,77 @@ final class AppStore: ObservableObject {
         return data
     }
 
-    /// 读取文件的前 `length` 字节（用于文本预览 / 大文件截断读取）
-    func readRemotePrefix(path: String, length: Int, progress: ((Double) -> Void)? = nil) async throws -> Data {
+    /// 读取文件的前 `length` 字节（用于文本预览 / 大文件截断读取）。
+    /// - Parameter totalBytes: 文件实际大小（来自目录列表）。已知大小时按块并发读取；
+    ///   未知或为 0 时顺序读取直到到达文件末尾。
+    func readRemotePrefix(path: String, length: Int, totalBytes: Int64? = nil,
+                          progress: ((Double) -> Void)? = nil) async throws -> Data {
+        guard length > 0 else { return Data() }
+        let chunk = min(Self.readChunkSize, max(4096, fileReadChunkLimit))
+        if let totalBytes, totalBytes > 0 {
+            let target = Int(min(Int64(length), totalBytes))
+            return try await readKnownRange(path: path, total: target, chunk: chunk, progress: progress)
+        }
+        // 大小未知：顺序读取直到读满 length 或到达文件末尾（返回空块）
         var result = Data()
         result.reserveCapacity(min(length, 8 * 1024 * 1024))
         var offset = 0
         while offset < length {
             try Task.checkCancellation()
-            let want = min(Self.fileChunkSize, length - offset)
+            let want = min(chunk, length - offset)
             let part = try await readRemoteChunk(path: path, offset: offset, length: want)
             if part.isEmpty { break }
             result.append(part)
             offset += part.count
             if let progress, length > 0 { progress(min(1, Double(offset) / Double(length))) }
-            if part.count < want { break }
+        }
+        return result
+    }
+
+    /// 已知文件大小时按固定块并发读取（最多同时 4 个请求），结束后按偏移拼回原顺序。
+    /// 每块不超过助手声明的 fs_read 上限（新助手 384 KB，旧助手 64 KB），
+    /// 因此旧版助手也能正确读取，只是往返次数更多。
+    private func readKnownRange(path: String, total: Int, chunk: Int,
+                                progress: ((Double) -> Void)?) async throws -> Data {
+        guard total > 0 else { return Data() }
+        let count = (total + chunk - 1) / chunk
+        var pieces = [Data?](repeating: nil, count: count)
+        var received = 0
+        let maxInFlight = min(Self.maxReadConcurrency, count)
+        try await withThrowingTaskGroup(of: (Int, Data).self) { group in
+            var next = 0
+            while next < maxInFlight {
+                let index = next
+                let offset = index * chunk
+                let want = min(chunk, total - offset)
+                group.addTask {
+                    let data = try await self.readRemoteChunk(path: path, offset: offset, length: want)
+                    return (index, data)
+                }
+                next += 1
+            }
+            while let finished = try await group.next() {
+                let (index, part) = finished
+                pieces[index] = part
+                received += part.count
+                if let progress { progress(min(1, Double(received) / Double(total))) }
+                if next < count {
+                    try Task.checkCancellation()
+                    let index2 = next
+                    let offset = index2 * chunk
+                    let want = min(chunk, total - offset)
+                    group.addTask {
+                        let data = try await self.readRemoteChunk(path: path, offset: offset, length: want)
+                        return (index2, data)
+                    }
+                    next += 1
+                }
+            }
+        }
+        var result = Data()
+        result.reserveCapacity(received)
+        for piece in pieces {
+            if let piece { result.append(piece) }
         }
         return result
     }
@@ -943,8 +1016,10 @@ final class AppStore: ObservableObject {
         if size > Self.maxTransferBytes {
             throw UbusError(code: -11, message: "文件大小 \(Fmt.bytes(size)) 超过 \(Fmt.bytes(Self.maxTransferBytes))，App 内暂不传输，请用 SMB / 网页下载")
         }
-        let limit = size > 0 ? Int(size) : Int(Self.maxTransferBytes)
-        return try await readRemotePrefix(path: path, length: limit, progress: progress)
+        if size <= 0 {
+            return try await readRemotePrefix(path: path, length: Int(Self.maxTransferBytes), progress: progress)
+        }
+        return try await readRemotePrefix(path: path, length: Int(size), totalBytes: size, progress: progress)
     }
 
     /// 分块写入文件：先写入 `<path>.rp-upload`，全部完成后原子替换目标文件。
