@@ -44,11 +44,17 @@ actor UbusClient {
         self.tlsDelegate = delegate
 
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 8
-        cfg.timeoutIntervalForResource = 15
+        // 会话层超时放宽到 30 秒，具体请求的超时由 rpc(..., timeout:) 精确控制（默认 8 秒）
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 45
         cfg.waitsForConnectivity = false
         cfg.httpAdditionalHeaders = ["Accept": "application/json"]
         self.session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+    }
+
+    /// 供任务组跨并发域传递任意 JSON 结果
+    private struct UncheckedBox: @unchecked Sendable {
+        let value: Any
     }
 
     private var ubusURL: URL {
@@ -104,23 +110,45 @@ actor UbusClient {
     /// 调用 ubus 对象方法。
     /// - Parameter reloginOnDenied: 遇到“权限不足或认证失败”（错误 6）时，是否先静默重登再重试一次。
     ///   会话过期时会自动恢复；已知可能被固件 ACL 合法拒绝的调用（`file` 插件）应传 false，避免无谓重登。
+    /// - Parameter timeout: 本次调用的超时秒数。默认 8 秒；`rc.list` 这类逐个 fork 脚本的慢接口可单独放宽。
     func call(_ object: String, _ method: String, _ params: [String: Any] = [:],
-              reloginOnDenied: Bool = true) async throws -> Any {
+              reloginOnDenied: Bool = true, timeout: TimeInterval = 8) async throws -> Any {
         guard let current = sid else {
             throw UbusError(code: 6, message: "尚未登录")
         }
         do {
-            return try await rpc(sid: current, object: object, method: method, params: params)
+            return try await rpc(sid: current, object: object, method: method, params: params, timeout: timeout)
         } catch let error as UbusError where error.code == 6 && reloginOnDenied && password != nil {
             try await performLogin()
             guard let renewed = sid else { throw error }
-            return try await rpc(sid: renewed, object: object, method: method, params: params)
+            return try await rpc(sid: renewed, object: object, method: method, params: params, timeout: timeout)
         }
     }
 
     // MARK: 底层 JSON-RPC
 
-    private func rpc(sid: String, object: String, method: String, params: [String: Any]) async throws -> Any {
+    /// 带超时的 RPC：请求本身放到子任务里，超时任务先返回则取消请求并抛出错误 7。
+    private func rpc(sid: String, object: String, method: String, params: [String: Any],
+                     timeout: TimeInterval = 8) async throws -> Any {
+        try await withThrowingTaskGroup(of: UncheckedBox.self) { group in
+            group.addTask {
+                let value = try await self.performRPC(sid: sid, object: object, method: method, params: params)
+                return UncheckedBox(value: value)
+            }
+            let seconds = max(0.5, timeout)
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                throw UbusError(code: 7, message: "请求超时（\(Int(seconds)) 秒）")
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else {
+                throw UbusError(code: 7, message: "请求超时")
+            }
+            return first.value
+        }
+    }
+
+    private func performRPC(sid: String, object: String, method: String, params: [String: Any]) async throws -> Any {
         let id = nextID
         nextID += 1
         let body: [String: Any] = [
@@ -132,7 +160,7 @@ actor UbusClient {
 
         var request = URLRequest(url: ubusURL)
         request.httpMethod = "POST"
-        request.timeoutInterval = 8
+        request.timeoutInterval = 30
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 

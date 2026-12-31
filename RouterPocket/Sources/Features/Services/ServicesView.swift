@@ -62,7 +62,9 @@ struct ServicesView: View {
             .navigationBarTitleDisplayMode(.inline)
             .refreshable { await store.refreshServices() }
             .task {
-                if store.services.isEmpty { await store.refreshServices() }
+                if store.services.isEmpty && !store.isLoadingServices {
+                    await store.refreshServices()
+                }
             }
             .confirmationDialog(
                 pending.map { "\($0.service.name) · \(actionTitle($0.action))" } ?? "",
@@ -148,20 +150,52 @@ struct ServicesView: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: 8) {
-            Image(systemName: "bolt.slash")
-                .font(.system(size: 28))
-                .foregroundStyle(Theme.textTertiary)
-            Text("未能读取服务列表")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(Theme.textSecondary)
-            Text("当前固件可能未开放 rc.list，可用终端页查看 /etc/init.d")
-                .font(.system(size: 11))
-                .foregroundStyle(Theme.textTertiary)
-                .multilineTextAlignment(.center)
+        VStack(spacing: 10) {
+            if store.isLoadingServices {
+                ProgressView()
+                    .tint(Theme.accent)
+                Text("正在读取服务列表…")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Theme.textSecondary)
+                Text("OpenWrt 原生接口较慢时最多等待 25 秒")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.textTertiary)
+            } else {
+                Image(systemName: store.servicesError == nil ? "bolt.slash" : "exclamationmark.triangle")
+                    .font(.system(size: 28))
+                    .foregroundStyle(store.servicesError == nil ? Theme.textTertiary : Theme.amber)
+                Text("未能读取服务列表")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(Theme.textSecondary)
+                if let error = store.servicesError {
+                    Text(error)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.textTertiary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("当前固件可能未开放 rc.list，可用终端页查看 /etc/init.d")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.textTertiary)
+                        .multilineTextAlignment(.center)
+                }
+                Button {
+                    Task { await store.refreshServices() }
+                } label: {
+                    Text("重新读取")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(Theme.accent.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 4)
+            }
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 40)
+        .padding(.vertical, 36)
+        .padding(.horizontal, 8)
     }
 
     private func actionTitle(_ action: String) -> String {

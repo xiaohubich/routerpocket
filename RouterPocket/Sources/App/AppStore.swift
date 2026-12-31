@@ -16,6 +16,10 @@ final class AppStore: ObservableObject {
     @Published var profiles: [RouterProfile] = [] {
         didSet { saveProfiles() }
     }
+    /// 用户自定义的设备备注名，键为小写 MAC 地址
+    @Published var deviceAliases: [String: String] = [:] {
+        didSet { UserDefaults.standard.set(deviceAliases, forKey: Keys.aliases) }
+    }
     @Published var activeProfileID: UUID? {
         didSet { UserDefaults.standard.set(activeProfileID?.uuidString, forKey: Keys.active) }
     }
@@ -40,6 +44,10 @@ final class AppStore: ObservableObject {
     @Published var historyTX: [Double] = []        // 上传速率历史
     @Published var lastUpdated: Date?
     @Published var busyService: String?
+    /// 正在读取服务列表（首次加载或手动刷新）
+    @Published var isLoadingServices = false
+    /// 服务列表读取失败的原因；为空表示没有错误
+    @Published var servicesError: String?
     @Published var helperStatus: HelperStatus = .unknown
     /// CPU 使用率不可用：固件禁止读 /proc/stat 且未安装路由助手
     @Published var cpuUnavailable = false
@@ -63,6 +71,7 @@ final class AppStore: ObservableObject {
         static let profiles = "rp.profiles"
         static let active = "rp.activeProfile"
         static let biometric = "rp.biometric"
+        static let aliases = "rp.deviceAliases"
     }
 
     init() {
@@ -74,8 +83,36 @@ final class AppStore: ObservableObject {
         if let s = defaults.string(forKey: Keys.active), let uuid = UUID(uuidString: s) {
             activeProfileID = uuid
         }
+        if let saved = defaults.dictionary(forKey: Keys.aliases) as? [String: String] {
+            deviceAliases = saved
+        }
         useBiometricLock = defaults.bool(forKey: Keys.biometric)
         locked = useBiometricLock && !profiles.isEmpty
+    }
+
+    // MARK: - 设备备注
+
+    func alias(for device: ClientDevice) -> String? {
+        let key = device.mac.lowercased()
+        guard !key.isEmpty, let value = deviceAliases[key], !value.isEmpty else { return nil }
+        return value
+    }
+
+    /// 保存设备备注；传空字符串表示清除备注
+    func setAlias(_ alias: String, for device: ClientDevice) {
+        let key = device.mac.lowercased()
+        guard !key.isEmpty else { return }
+        let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            if deviceAliases[key] != nil {
+                deviceAliases.removeValue(forKey: key)
+            }
+        } else {
+            let limited = String(trimmed.prefix(40))
+            if deviceAliases[key] != limited {
+                deviceAliases[key] = limited
+            }
+        }
     }
 
     // MARK: - 配置与凭据
@@ -154,6 +191,9 @@ final class AppStore: ObservableObject {
             helperStatus = .unknown
             cpuSource = .probing
             cpuUnavailable = false
+            services = []
+            servicesError = nil
+            isLoadingServices = false
             isLoggedIn = true
             lastError = nil
             await refreshAll()
@@ -176,6 +216,8 @@ final class AppStore: ObservableObject {
         system = SystemSnapshot()
         devices = []
         services = []
+        servicesError = nil
+        isLoadingServices = false
         trafficHistory = []
         historyTX = []
         lastTrafficSample = nil
@@ -385,6 +427,7 @@ final class AppStore: ObservableObject {
             await refreshCPU()
         }
         await refreshTemperature()
+        await refreshServices()
         return true
     }
 
@@ -599,20 +642,58 @@ final class AppStore: ObservableObject {
         }
     }
 
-    // MARK: 服务（rc list / rc init）
+    // MARK: 服务（路由助手 services 优先 / rc list 回退 / rc init 控制）
 
+    /// 读取服务列表。
+    /// 原生 `rc.list` 在 OpenWrt 里会为 /etc/init.d 下每个脚本依次 fork 一次 `running`
+    /// （rpcd rc.c），iStoreOS 动辄上百个服务，常超过 8 秒导致客户端超时，页面于是空白。
+    /// 因此优先走路由助手 `services`（一次扫描 /etc/init.d、/etc/rc.d 与 procd 服务表，几十毫秒），
+    /// 助手未安装或版本较旧时再回退 `rc.list`（放宽到 25 秒），并把失败原因显示在页面上。
     func refreshServices() async {
         guard let client else { return }
-        guard let raw = try? await client.call("rc", "list") else { return }
-        let map: [String: Any]
-        if let dict = raw as? [String: Any], let inner = dict["services"] as? [String: Any] {
-            map = inner
-        } else if let dict = raw as? [String: Any] {
-            map = dict
-        } else {
+        if isLoadingServices { return }
+        isLoadingServices = true
+        defer { isLoadingServices = false }
+
+        // 1) 路由助手：一次完成，不逐个启动脚本
+        if let raw = try? await client.call(RouterHelper.object, "services", [:], reloginOnDenied: false),
+           let list = Self.parseServices(raw), !list.isEmpty {
+            services = list
+            servicesError = nil
+            helperStatus = .installed
             return
         }
-        services = map.compactMap { name, value -> RouterService? in
+
+        // 2) 回退 rpcd 原生 rc.list
+        do {
+            let raw = try await client.call("rc", "list", [:], timeout: 25)
+            guard let list = Self.parseServices(raw), !list.isEmpty else {
+                servicesError = "路由器返回了无法识别的服务数据（rc.list 结果为空）"
+                return
+            }
+            services = list
+            servicesError = nil
+        } catch let error as UbusError where error.code == 3 || error.code == 4 {
+            servicesError = "当前固件没有 rc.list 接口，请在「设置 → 路由助手」安装助手后重试"
+        } catch {
+            let reason = friendly(error)
+            if helperStatus == .installed {
+                servicesError = "\(reason)。助手可能是旧版本，请到「设置 → 路由助手」重新复制并执行安装命令"
+            } else {
+                servicesError = "\(reason)。安装路由助手后可立即读取服务列表（设置 → 路由助手）"
+            }
+        }
+    }
+
+    private nonisolated static func parseServices(_ raw: Any) -> [RouterService]? {
+        guard let dict = raw as? [String: Any] else { return nil }
+        let map: [String: Any]
+        if let inner = dict["services"] as? [String: Any] {
+            map = inner
+        } else {
+            map = dict
+        }
+        return map.compactMap { name, value -> RouterService? in
             guard let info = value as? [String: Any] else { return nil }
             let running = (info["running"] as? Bool) ?? ((info["running"] as? NSNumber)?.boolValue ?? false)
             let enabled = (info["enabled"] as? Bool) ?? ((info["enabled"] as? NSNumber)?.boolValue ?? false)
@@ -626,7 +707,8 @@ final class AppStore: ObservableObject {
         busyService = service.name
         defer { busyService = nil }
         do {
-            _ = try await client.call("rc", "init", ["name": service.name, "action": action])
+            // 重启防火墙 / 代理这类服务可能要几秒，放宽超时避免误报失败
+            _ = try await client.call("rc", "init", ["name": service.name, "action": action], timeout: 30)
             await refreshServices()
         } catch {
             lastError = friendly(error)

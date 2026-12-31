@@ -9,8 +9,8 @@
 | 页面 | 能力 | 依赖 |
 | --- | --- | --- |
 | 概览 | CPU 使用率（/proc/stat 计数差分）、内存使用率、三分钟负载、CPU 温度、实时上下行流量 + 迷你曲线、运行时长、固件版本；含“释放缓存”“重启路由”快捷操作 | 路由助手 `stats` / `drop_caches`（回退 `file.read`）、`system info`、`luci-rpc getNetworkDevices` |
-| 设备 | 读取 DHCP 租约 + 主机表，展示主机名 / IP / MAC / 在线状态，支持搜索 | `luci-rpc getDHCPLeases` / `getHostHints`（回退 `/tmp/dhcp.leases`） |
-| 服务 | 列出 `/etc/init.d` 服务及运行、自启状态，可启动 / 停止 / 重启 / 开关自启（带二次确认） | `rc` ubus 对象 |
+| 设备 | 读取 DHCP 租约 + 主机表，展示主机名 / IP / MAC / 在线状态；**点任意设备可自定义备注名**（如“客厅电视”，按 MAC 本地保存），支持按备注 / 主机名 / IP / MAC 搜索 | `luci-rpc getDHCPLeases` / `getHostHints`（回退 `/tmp/dhcp.leases`） |
+| 服务 | 列出 `/etc/init.d` 服务及运行、自启状态，可启动 / 停止 / 重启 / 开关自启（带二次确认）；读取失败时在页面显示原因与重试 | 路由助手 `services`（回退 `rc.list`，25 秒超时）、`rc.init` |
 | 终端 | 文件浏览器（默认 `/etc/config`），只读查看配置文件（权限不足时由路由助手 `read` 代读）；右上角打开内嵌 LuCI 网页（尝试自动登录，可进 ttyd 终端） | `file` ubus 对象、路由助手 `read`、`luci` 网页 |
 | 设置 | 多路由器配置、HTTPS 与自签证书开关、路由助手状态与安装命令、面容 ID / 触控 ID 解锁、断开连接 | Keychain、LocalAuthentication |
 
@@ -21,13 +21,14 @@ OpenWrt 22.03（含 iStoreOS 22.03.7）的 `rpcd` 对 `file` 插件采用**路�
 - `file.read` 只允许读取 ACL 里列出的路径，`/proc/stat`、`/sys/class/thermal/*`、`/etc/config/*`、`/tmp/dhcp.leases` 默认都**不在**白名单 → 表现就是 **CPU 使用率一直是 0%**、温度读不到、配置文件打不开；
 - `file.exec` 只允许 ACL 里写死的命令（如 `/sbin/reboot`、`/bin/umount`），`/bin/sh -c "echo 3 > /proc/sys/vm/drop_caches"` 不在其中 → 表现就是点 **释放缓存 / 部分操作提示「权限不足或认证失败」（ubus 错误 6）**。
 
-`/ubus` 的 HTTP 入口会自动把会话 ID 注入参数，所以即使用 root 登录也绕不过这份白名单。解决办法是在路由器上安装一个几十行的 rpcd 小脚本（`/usr/libexec/rpcd/routerpocket`），它以 root 身份运行，只提供三个方法：
+`/ubus` 的 HTTP 入口会自动把会话 ID 注入参数，所以即使用 root 登录也绕不过这份白名单。解决办法是在路由器上安装一个几十行的 rpcd 小脚本（`/usr/libexec/rpcd/routerpocket`），它以 root 身份运行，只提供四个方法：
 
 | 方法 | 作用 |
 | --- | --- |
 | `stats` | 返回 `/proc/stat` 第一行计数 + thermal_zone / hwmon 温度读数（App 每 3 秒差分算 CPU%） |
 | `drop_caches` | `sync` 后写入 `3 > /proc/sys/vm/drop_caches` |
 | `read` | 读取文本文件（≤128 KB，JSON 转义；供配置文件查看回退） |
+| `services` | 一次扫描 `/etc/init.d`、`/etc/rc.d` 与 procd 服务表，返回全部服务的运行 / 自启状态（原生 `rc.list` 会逐个脚本 fork，iStoreOS 上常超过 8 秒导致超时） |
 
 脚本由 rpcd 作为普通插件加载（脚本类方法不走 `file` 的路径白名单），同时附带一个 ACL 声明文件便于审计。**安装一次即可，重启/升级保留**（升级固件若清空 `/usr/libexec` 需重装）。App 在「设置 → 路由助手」里提供复制命令和“重新检测”。
 
@@ -59,7 +60,7 @@ ubus call system board | head -20
 ```sh
 cat > /usr/libexec/rpcd/routerpocket <<'RPEOF'
 #!/bin/sh
-# RouterPocket helper for rpcd: stats / drop_caches / read
+# RouterPocket helper for rpcd: stats / drop_caches / read / services
 
 rp_read_stats() {
     cpu=""
@@ -114,15 +115,111 @@ rp_read_file() {
     printf '{"data":"%s"}\n' "$data"
 }
 
+rp_services() {
+    initlist=""
+    for f in /etc/init.d/*; do
+        [ -f "$f" ] || continue
+        initlist="$initlist ${f##*/}"
+    done
+    rcdlist=""
+    for f in /etc/rc.d/S??*; do
+        [ -x "$f" ] || continue
+        rcdlist="$rcdlist ${f##*/}"
+    done
+    ubus call service list 2>/dev/null | awk -v initlist="$initlist" -v rcdlist="$rcdlist" '
+    {
+        text = text $0 "\n"
+    }
+    END {
+        cnt = split(rcdlist, rcarr, " ")
+        for (i = 1; i <= cnt; i++) {
+            nm = rcarr[i]
+            if (nm ~ /^S[0-9][0-9]/)
+                enabled[substr(nm, 4)] = 1
+        }
+        n = length(text)
+        depth = 0
+        svc = ""
+        pending = ""
+        i = 1
+        while (i <= n) {
+            c = substr(text, i, 1)
+            if (c == "\"") {
+                j = i + 1
+                s = ""
+                while (j <= n) {
+                    ch = substr(text, j, 1)
+                    if (ch == "\\") {
+                        s = s substr(text, j, 2)
+                        j += 2
+                        continue
+                    }
+                    if (ch == "\"")
+                        break
+                    s = s ch
+                    j++
+                }
+                i = j + 1
+                k = i
+                while (k <= n && index(" \t\r\n", substr(text, k, 1)) > 0)
+                    k++
+                if (k <= n && substr(text, k, 1) == ":") {
+                    k++
+                    while (k <= n && index(" \t\r\n", substr(text, k, 1)) > 0)
+                        k++
+                    if (substr(text, k, 1) == "{") {
+                        pending = s
+                    } else if (s == "running" && depth == 4 && objkey[3] == "instances" && svc != "" && substr(text, k, 4) == "true") {
+                        running[svc] = 1
+                    }
+                    i = k
+                    continue
+                }
+                continue
+            }
+            if (c == "{") {
+                depth++
+                objkey[depth] = pending
+                if (depth == 2)
+                    svc = pending
+                pending = ""
+                i++
+                continue
+            }
+            if (c == "}") {
+                objkey[depth] = ""
+                depth--
+                if (depth <= 1)
+                    svc = ""
+                i++
+                continue
+            }
+            i++
+        }
+        out = ""
+        cnt = split(initlist, names, " ")
+        for (i = 1; i <= cnt; i++) {
+            nm = names[i]
+            if (nm == "")
+                continue
+            r = (nm in running) ? "true" : "false"
+            e = (nm in enabled) ? "true" : "false"
+            out = out (out == "" ? "" : ",") "\"" nm "\":{\"running\":" r ",\"enabled\":" e "}"
+        }
+        printf "{\"services\":{%s}}\n", out
+    }'
+}
+
 case "$1" in
 list)
-    echo '{"stats":{},"drop_caches":{},"read":{"path":"String"}}'
+    echo '{"stats":{},"drop_caches":{},"read":{"path":"String"},"services":{}}'
     ;;
 call)
     case "$2" in
     stats) rp_read_stats ;;
     drop_caches) rp_drop_caches ;;
     read) rp_read_file ;;
+    services) rp_services ;;
     *) echo '{}' ;;
     esac
     ;;
@@ -135,8 +232,8 @@ chmod 755 /usr/libexec/rpcd/routerpocket
 cat > /usr/share/rpcd/acl.d/routerpocket.json <<'JSONEOF'
 {
     "routerpocket": {
-        "description": "RouterPocket helper (stats, drop_caches, read)",
-        "read": { "ubus": { "routerpocket": [ "stats", "read" ] } },
+        "description": "RouterPocket helper (stats, drop_caches, read, services)",
+        "read": { "ubus": { "routerpocket": [ "stats", "read", "services" ] } },
         "write": { "ubus": { "routerpocket": [ "drop_caches" ] } }
     }
 }
@@ -145,7 +242,7 @@ JSONEOF
 echo "RouterPocket helper installed"
 ```
 
-看到 `RouterPocket helper installed` 即完成；随后在 App「设置 → 路由助手」点「重新检测」，或在首页下拉刷新。验证命令：`ubus call routerpocket stats`、`ubus call routerpocket drop_caches`。
+看到 `RouterPocket helper installed` 即完成；随后在 App「设置 → 路由助手」点「重新检测」，或在首页下拉刷新。验证命令：`ubus call routerpocket stats`、`ubus call routerpocket drop_caches`、`ubus call routerpocket services`。
 
 卸载：删除 `/usr/libexec/rpcd/routerpocket` 与 `/usr/share/rpcd/acl.d/routerpocket.json` 后执行 `/etc/init.d/rpcd restart`。
 
@@ -213,8 +310,9 @@ preview/ui-preview.html            # 五个界面的高保真样机（浏览器�
 | 点「释放缓存」提示 `权限不足或认证失败` 或引导安装助手 | 22.03 的 `file.exec` 只允许白名单命令，`/bin/sh` 被拒（ubus 错误 6）：按第 2 步安装路由助手后即可直接释放 |
 | 温度显示 `—` | 平台没有 thermal_zone / hwmon 传感器（虚拟化或部分软路由），或尚未安装路由助手 |
 | 终端里打开配置文件提示需要安装助手 | `file.read` 被路径 ACL 限制，助手 `read` 方法会代读；安装后自动生效 |
-| 服务列表为空 | 固件限制 `rc` 对象：先用终端页看 `/etc/init.d`，后续可增加 `file exec` 读取 |
+| 服务列表为空 / 未能读取服务列表 | 原生 `rc.list` 在 iStoreOS 上会逐个脚本 fork 执行 `running`，常超过 8 秒而超时（v0.2.0 的 8 秒超时即此原因）。v0.3.0 起改由路由助手 `services` 读取（几十毫秒）；旧版助手没有该方法，重新执行第 2 节安装命令并重启 rpcd 即可，页面会显示具体失败原因并可点「重新读取」 |
 | 流量不动 | `luci-rpc getNetworkDevices` 无统计字段且 `/proc/net/dev` 读取失败；安装路由助手后可改走助手读取 |
+| 设备全显示“未知设备” | 路由器没给出主机名（常见于手机、智能家居）；在设备页点该设备设置备注名即可，备注按 MAC 保存在手机本地，可随时修改或清除 |
 | 网页版 LuCI 没有自动登录 | LuCI 登录 Cookie 名随版本变化，退化为在网页里手输一次 |
 
 ## 后续可加

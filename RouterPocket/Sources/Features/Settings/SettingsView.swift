@@ -87,7 +87,7 @@ struct SettingsView: View {
 
                     section("关于") {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("RouterPocket 0.2.0")
+                            Text("RouterPocket 0.3.0")
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(.white)
                             Text("OpenWrt / iStoreOS 局域网控制台 · iOS 16+ · 通过 /ubus 与 rpcd 通信，不依赖云端")
