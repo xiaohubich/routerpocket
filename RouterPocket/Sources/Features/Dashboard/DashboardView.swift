@@ -4,7 +4,8 @@ import SwiftUI
 struct DashboardView: View {
     @EnvironmentObject var store: AppStore
     @State private var showRebootConfirm = false
-    @State private var rebootMessage: String?
+    @State private var actionMessage: String?
+    @State private var actionIsError = false
 
     var body: some View {
         NavigationStack {
@@ -25,10 +26,12 @@ struct DashboardView: View {
 
                     quickActions
 
-                    if let msg = rebootMessage {
+                    if let msg = actionMessage {
                         Text(msg)
                             .font(.system(size: 11))
-                            .foregroundStyle(Theme.textSecondary)
+                            .foregroundStyle(actionIsError ? Theme.amber : Theme.textSecondary)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
 
                     Text("每 3 秒自动刷新 · 最后更新 \(store.lastUpdated.map { Fmt.clock($0) } ?? "—")")
@@ -58,7 +61,8 @@ struct DashboardView: View {
                 Button("重启", role: .destructive) {
                     Task {
                         let ok = await store.rebootRouter()
-                        rebootMessage = ok ? "重启指令已发送，预计 30~60 秒后恢复" : "重启失败"
+                        actionMessage = ok ? "重启指令已发送，预计 30~60 秒后恢复" : "重启失败"
+                        actionIsError = !ok
                     }
                 }
                 Button("取消", role: .cancel) {}
@@ -143,21 +147,44 @@ struct DashboardView: View {
 
     private var cpuTile: some View {
         StatTile(title: "CPU 使用率", icon: "cpu", tint: cpuTint) {
-            Text(Fmt.percent(store.system.cpuPercent))
-                .font(.system(size: 26, weight: .bold, design: .rounded))
-                .foregroundStyle(.white)
-            ProgressBar(value: store.system.cpuPercent, tint: cpuTint)
-            Text(loadText)
-                .font(.system(size: 10))
-                .foregroundStyle(Theme.textTertiary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
+            if let usage = store.system.cpuPercent {
+                Text(Fmt.percent(usage))
+                    .font(.system(size: 26, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+                ProgressBar(value: usage, tint: cpuTint)
+                Text(loadText)
+                    .font(.system(size: 10))
+                    .foregroundStyle(Theme.textTertiary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            } else {
+                Text("—")
+                    .font(.system(size: 26, weight: .bold, design: .rounded))
+                    .foregroundStyle(Theme.textTertiary)
+                if store.cpuUnavailable {
+                    Text("需安装路由助手")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Theme.amber)
+                        .lineLimit(1)
+                } else {
+                    Text("采样中…")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.textTertiary)
+                        .lineLimit(1)
+                }
+                Text(loadText)
+                    .font(.system(size: 10))
+                    .foregroundStyle(Theme.textTertiary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
         }
     }
 
     private var cpuTint: Color {
-        if store.system.cpuPercent >= 0.85 { return Theme.red }
-        if store.system.cpuPercent >= 0.6 { return Theme.amber }
+        let usage = store.system.cpuPercent ?? 0
+        if usage >= 0.85 { return Theme.red }
+        if usage >= 0.6 { return Theme.amber }
         return Theme.blue
     }
 
@@ -267,7 +294,13 @@ struct DashboardView: View {
                 Task { await store.refreshAll() }
             }
             QuickAction(icon: "wand.and.stars", title: "释放缓存", tint: Theme.blue) {
-                Task { await store.dropCaches() }
+                Task {
+                    actionMessage = "正在释放缓存…"
+                    actionIsError = false
+                    let msg = await store.dropCaches()
+                    actionMessage = msg
+                    actionIsError = !msg.hasPrefix("已")
+                }
             }
             QuickAction(icon: "power", title: "重启路由", tint: Theme.red) {
                 showRebootConfirm = true

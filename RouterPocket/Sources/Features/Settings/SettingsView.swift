@@ -5,6 +5,7 @@ struct SettingsView: View {
     @State private var editingProfile: RouterProfile?
     @State private var showNew = false
     @State private var showDisconnectConfirm = false
+    @State private var showHelperSheet = false
 
     var body: some View {
         NavigationStack {
@@ -59,6 +60,10 @@ struct SettingsView: View {
                         .card()
                     }
 
+                    section("路由助手") {
+                        helperCard
+                    }
+
                     section("连接") {
                         VStack(spacing: 12) {
                             Button {
@@ -82,7 +87,7 @@ struct SettingsView: View {
 
                     section("关于") {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("RouterPocket 0.1.0")
+                            Text("RouterPocket 0.2.0")
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(.white)
                             Text("OpenWrt / iStoreOS 局域网控制台 · iOS 16+ · 通过 /ubus 与 rpcd 通信，不依赖云端")
@@ -107,6 +112,9 @@ struct SettingsView: View {
             .sheet(isPresented: $showNew) {
                 ProfileEditorView(profile: nil)
             }
+            .sheet(isPresented: $showHelperSheet) {
+                HelperInstallSheet()
+            }
             .confirmationDialog("断开与路由器的连接？", isPresented: $showDisconnectConfirm, titleVisibility: .visible) {
                 Button("断开", role: .destructive) {
                     store.disconnect()
@@ -114,6 +122,59 @@ struct SettingsView: View {
                 Button("取消", role: .cancel) {}
             }
         }
+    }
+
+    private var helperCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: helperInstalled ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                    .font(.system(size: 15))
+                    .foregroundStyle(helperInstalled ? Theme.accent : Theme.amber)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(helperTitle)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.white)
+                    Text("CPU 使用率、CPU 温度、释放缓存和配置文件查看都依赖它。OpenWrt 22.03 的 rpcd 默认禁止通过 ubus 读取 /proc/stat、/etc/config 或执行命令，只需在路由器上一次性安装这个只读小脚本（stats / read / drop_caches），重启后仍然有效。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.textTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            HStack(spacing: 10) {
+                miniButton("查看安装命令") { showHelperSheet = true }
+                miniButton("重新检测") {
+                    Task { await store.detectHelper() }
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(14)
+        .card()
+    }
+
+    private var helperInstalled: Bool {
+        store.helperStatus == .installed
+    }
+
+    private var helperTitle: String {
+        switch store.helperStatus {
+        case .installed: return "路由助手已安装"
+        case .missing: return "路由助手未安装"
+        case .unknown: return "路由助手状态：尚未检测"
+        }
+    }
+
+    private func miniButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.accent)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Theme.accent.opacity(0.12), in: Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     private func profileRow(_ p: RouterProfile) -> some View {

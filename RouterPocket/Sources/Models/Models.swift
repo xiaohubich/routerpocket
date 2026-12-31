@@ -40,7 +40,7 @@ struct SystemSnapshot: Equatable {
     var swapTotal: Int64 = 0
     var swapFree: Int64 = 0
     var temperature: Double?
-    var cpuPercent: Double = 0      // 0...1，采样 /proc/stat 得到
+    var cpuPercent: Double?         // 0...1；nil 表示尚未采样或固件禁止读取
     var rxBytes: Int64 = 0
     var txBytes: Int64 = 0
     var rxRate: Double = 0          // bytes/s

@@ -8,3 +8,4 @@ build/
 *.ipa
 Payload/
 .logs/
+.tmp/

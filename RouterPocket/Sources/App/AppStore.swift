@@ -2,6 +2,13 @@ import Foundation
 import SwiftUI
 import LocalAuthentication
 
+/// 路由器侧 rpcd 助手（routerpocket 对象）的检测状态
+enum HelperStatus {
+    case unknown      // 尚未探测
+    case installed    // 已安装，CPU / 温度 / 释放缓存 / 文件读取均可用
+    case missing      // 未安装，退回旧版 file.* 通道（多数 22.03 固件会被 ACL 拒绝）
+}
+
 @MainActor
 final class AppStore: ObservableObject {
 
@@ -33,10 +40,24 @@ final class AppStore: ObservableObject {
     @Published var historyTX: [Double] = []        // 上传速率历史
     @Published var lastUpdated: Date?
     @Published var busyService: String?
+    @Published var helperStatus: HelperStatus = .unknown
+    /// CPU 使用率不可用：固件禁止读 /proc/stat 且未安装路由助手
+    @Published var cpuUnavailable = false
 
     private var client: UbusClient?
     private var lastTrafficSample: (rx: Int64, tx: Int64, at: Date)?
     private var lastCPUSample: (idle: Double, total: Double)?
+
+    /// CPU 采样当前走的通道：助手 → 旧版 file.read → 不可用
+    private enum CPUSource {
+        case probing, helper, file, unavailable
+    }
+    private var cpuSource: CPUSource = .probing
+
+    private struct HelperStats {
+        var cpu: [Double]
+        var temps: [Double]
+    }
 
     private enum Keys {
         static let profiles = "rp.profiles"
@@ -130,6 +151,9 @@ final class AppStore: ObservableObject {
             lastCPUSample = nil
             trafficHistory = []
             historyTX = []
+            helperStatus = .unknown
+            cpuSource = .probing
+            cpuUnavailable = false
             isLoggedIn = true
             lastError = nil
             await refreshAll()
@@ -158,6 +182,9 @@ final class AppStore: ObservableObject {
         lastCPUSample = nil
         lastUpdated = nil
         lastError = nil
+        helperStatus = .unknown
+        cpuSource = .probing
+        cpuUnavailable = false
     }
 
     func friendly(_ error: Error) -> String {
@@ -240,18 +267,69 @@ final class AppStore: ObservableObject {
                 snap.hostname = info.string("hostname")
             }
             system = snap
+            if lastError != nil { lastError = nil }
         } catch {
             lastError = friendly(error)
         }
     }
 
-    // MARK: CPU 使用率（采样 /proc/stat，与 LuCI 状态页同一算法）
+    // MARK: CPU 使用率（路由助手 stats 读取 /proc/stat 计数，回退 file.read）
 
     func refreshCPU() async {
         guard let client else { return }
-        guard let text = await readSmallFile("/proc/stat", using: client),
-              let line = text.split(separator: "\n").first(where: { $0.hasPrefix("cpu ") }) else { return }
-        let nums = line.split(separator: " ").dropFirst().compactMap { Double($0) }
+
+        switch cpuSource {
+        case .helper:
+            if let stats = await fetchHelperStats(client) {
+                applyCPUSample(stats.cpu)
+            } else {
+                // 助手被卸载或 rpcd 重启：回到探测流程
+                helperStatus = .missing
+                cpuSource = .probing
+            }
+
+        case .file:
+            if let text = await readSmallFile("/proc/stat", using: client),
+               let nums = Self.parseCPUStatLine(text) {
+                applyCPUSample(nums)
+            } else {
+                cpuSource = .probing
+            }
+
+        case .probing:
+            // 优先路由助手；没有则退回旧固件允许的 file.read（OpenWrt 22.03 默认会被 ACL 拒绝）
+            if let stats = await fetchHelperStats(client) {
+                helperStatus = .installed
+                cpuSource = .helper
+                applyCPUSample(stats.cpu)
+            } else {
+                helperStatus = .missing
+                if let text = await readSmallFile("/proc/stat", using: client),
+                   let nums = Self.parseCPUStatLine(text) {
+                    cpuSource = .file
+                    applyCPUSample(nums)
+                } else {
+                    cpuSource = .unavailable
+                    markCPUUnavailable()
+                }
+            }
+
+        case .unavailable:
+            break
+        }
+    }
+
+    private func markCPUUnavailable() {
+        lastCPUSample = nil
+        if !cpuUnavailable { cpuUnavailable = true }
+        if system.cpuPercent != nil {
+            var snap = system
+            snap.cpuPercent = nil
+            system = snap
+        }
+    }
+
+    private func applyCPUSample(_ nums: [Double]) {
         guard nums.count >= 4 else { return }
         // user nice system idle iowait irq softirq steal [guest guest_nice]
         let firstEight = Array(nums.prefix(8))
@@ -267,7 +345,47 @@ final class AppStore: ObservableObject {
                 system = snap
             }
         }
+        if cpuUnavailable { cpuUnavailable = false }
         lastCPUSample = (idle: idle, total: total)
+    }
+
+    private nonisolated static func parseCPUStatLine(_ text: String) -> [Double]? {
+        guard let line = text.split(separator: "\n").first(where: {
+            $0.hasPrefix("cpu ") || $0.hasPrefix("cpu\t")
+        }) else { return nil }
+        let nums = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            .dropFirst()
+            .compactMap { Double($0) }
+        return nums.count >= 4 ? nums : nil
+    }
+
+    // MARK: 路由助手（routerpocket）
+
+    private func fetchHelperStats(_ client: UbusClient) async -> HelperStats? {
+        guard let raw = try? await client.call(RouterHelper.object, "stats", [:], reloginOnDenied: false),
+              let dict = raw as? [String: Any] else { return nil }
+        let cpuNums = dict.string("cpu").split(separator: " ").compactMap { Double($0) }
+        let temps = (dict["temps"] as? [NSNumber])?.map { $0.doubleValue } ?? []
+        guard cpuNums.count >= 4 || !temps.isEmpty else { return nil }
+        return HelperStats(cpu: cpuNums, temps: temps)
+    }
+
+    /// 重新检测路由助手（安装/卸载后调用）。检测通过会顺带刷新 CPU 与温度。
+    @discardableResult
+    func detectHelper() async -> Bool {
+        guard let client else { return false }
+        guard let stats = await fetchHelperStats(client) else {
+            helperStatus = .missing
+            return false
+        }
+        helperStatus = .installed
+        if stats.cpu.count >= 4 {
+            cpuSource = .helper
+            cpuUnavailable = false
+            await refreshCPU()
+        }
+        await refreshTemperature()
+        return true
     }
 
     // MARK: 实时流量（/proc/net/dev 采样，失败时回退 luci-rpc）
@@ -296,11 +414,8 @@ final class AppStore: ObservableObject {
     }
 
     private func readTrafficCounters(_ client: UbusClient) async -> (rx: Int64, tx: Int64)? {
-        if let text = await readSmallFile("/proc/net/dev", using: client) {
-            if let counters = Self.parseNetDev(text) { return counters }
-        }
-        // 回退：部分固件没有 rpcd-mod-file
-        if let raw = try? await client.call("luci-rpc", "getNetworkDevices"),
+        // 优先 luci-rpc：root 会话有 ACL，不受 file.read 路径白名单限制
+        if let raw = try? await client.call("luci-rpc", "getNetworkDevices", [:], reloginOnDenied: false),
            let map = raw as? [String: Any] {
             var rx: Int64 = 0
             var tx: Int64 = 0
@@ -311,6 +426,10 @@ final class AppStore: ObservableObject {
                 tx += stats.int64("tx_bytes")
             }
             if rx > 0 || tx > 0 { return (rx, tx) }
+        }
+        // 回退：旧固件 / 宽松 ACL 环境直接读 /proc/net/dev
+        if let text = await readSmallFile("/proc/net/dev", using: client) {
+            if let counters = Self.parseNetDev(text) { return counters }
         }
         return nil
     }
@@ -347,10 +466,24 @@ final class AppStore: ObservableObject {
         return (rxTotal > 0 || txTotal > 0) ? (rxTotal, txTotal) : nil
     }
 
-    // MARK: 温度（iStoreOS x86：thermal_zone / hwmon coretemp 逐个回退）
+    // MARK: 温度（路由助手 stats 优先；旧固件回退 file.read sysfs / luci-rpc）
 
     func refreshTemperature() async {
         guard let client else { return }
+
+        // 1. 路由助手返回的 thermal_zone / hwmon 读数
+        if let stats = await fetchHelperStats(client) {
+            if helperStatus != .installed {
+                helperStatus = .installed
+            }
+            if cpuSource == .unavailable || cpuSource == .probing { cpuSource = .helper }
+            if let celsius = Self.pickTemperature(stats.temps) {
+                applyTemperature(celsius)
+                return
+            }
+        }
+
+        // 2. 旧固件：直接 file.read sysfs（22.03 默认会被 ACL 拒绝，逐路径失败后跳过）
         let paths = [
             "/sys/class/thermal/thermal_zone0/temp",
             "/sys/class/thermal/thermal_zone1/temp",
@@ -363,32 +496,65 @@ final class AppStore: ObservableObject {
                   let raw = Double(text.trimmingCharacters(in: .whitespacesAndNewlines)) else { continue }
             let celsius = raw > 200 ? raw / 1000.0 : raw
             guard celsius > 0, celsius < 150 else { continue }
-            var snap = system
-            snap.temperature = celsius
-            system = snap
+            applyTemperature(celsius)
             return
         }
-        // 兜底：iStoreOS 扩展接口（若存在）
-        if let raw = try? await client.call("luci-rpc", "getTempInfo"),
+
+        // 3. 兜底：部分固件的 luci-rpc 扩展接口
+        if let raw = try? await client.call("luci-rpc", "getTempInfo", [:], reloginOnDenied: false),
            let map = raw as? [String: Any] {
             for (_, value) in map {
-                if let v = value as? NSNumber, v.doubleValue > 0 {
-                    var snap = system
-                    snap.temperature = v.doubleValue
-                    system = snap
+                if let v = value as? NSNumber, v.doubleValue > 0, v.doubleValue < 150 {
+                    applyTemperature(v.doubleValue)
                     return
                 }
             }
         }
+
+        // 都没读到：清掉旧值，界面显示“暂未读到温度传感器”
+        if system.temperature != nil {
+            applyTemperature(nil)
+        }
     }
 
-    // MARK: 在线设备（/tmp/dhcp.leases 为主，getHostHints 补全）
+    private nonisolated static func pickTemperature(_ values: [Double]) -> Double? {
+        for raw in values {
+            let celsius = raw > 200 ? raw / 1000.0 : raw
+            if celsius > 0, celsius < 150 { return celsius }
+        }
+        return nil
+    }
+
+    private func applyTemperature(_ celsius: Double?) {
+        var snap = system
+        snap.temperature = celsius
+        system = snap
+    }
+
+    // MARK: 在线设备（luci-rpc 租约为主，旧固件回退 /tmp/dhcp.leases，getHostHints 补全）
 
     func refreshDevices() async {
         guard let client else { return }
         var result: [String: ClientDevice] = [:]
 
-        if let text = await readSmallFile("/tmp/dhcp.leases", using: client) {
+        // 1. 新版 luci-rpc 租约接口（22.03 已提供 getDHCPLeases，且 root 会话有 ACL）
+        if let raw = try? await client.call("luci-rpc", "getDHCPLeases", [:], reloginOnDenied: false),
+           let leases = raw as? [[String: Any]] {
+            for lease in leases {
+                let mac = lease.string("macaddr").lowercased()
+                let ip = lease.string("ipaddr")
+                guard !mac.isEmpty, !ip.isEmpty, mac != "00:00:00:00:00:00" else { continue }
+                let host = lease.string("hostname")
+                var device = ClientDevice(mac: mac, ip: ip, hostname: host == "*" ? "" : host, expires: nil)
+                if let exp = lease["expires"] as? NSNumber, exp.doubleValue > 0 {
+                    device.expires = Date(timeIntervalSince1970: exp.doubleValue)
+                }
+                result[mac] = device
+            }
+        }
+
+        // 2. 旧固件 / 宽松 ACL 环境：直接读 /tmp/dhcp.leases
+        if result.isEmpty, let text = await readSmallFile("/tmp/dhcp.leases", using: client) {
             for line in text.split(separator: "\n") {
                 let parts = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
                 guard parts.count >= 4, let expiry = Double(parts[0]) else { continue }
@@ -402,25 +568,8 @@ final class AppStore: ObservableObject {
             }
         }
 
-        // 新版 luci-rpc 的租约接口（22.03 可能没有，有则合并）
-        if let raw = try? await client.call("luci-rpc", "getDHCPLeases"),
-           let leases = raw as? [[String: Any]] {
-            for lease in leases {
-                let mac = lease.string("macaddr").lowercased()
-                let ip = lease.string("ipaddr")
-                guard !mac.isEmpty, !ip.isEmpty else { continue }
-                if result[mac] == nil {
-                    let host = lease.string("hostname")
-                    var device = ClientDevice(mac: mac, ip: ip, hostname: host == "*" ? "" : host, expires: nil)
-                    if let exp = lease["expires"] as? NSNumber, exp.doubleValue > 0 {
-                        device.expires = Date(timeIntervalSince1970: exp.doubleValue)
-                    }
-                    result[mac] = device
-                }
-            }
-        }
-
-        if let raw = try? await client.call("luci-rpc", "getHostHints"),
+        // 3. getHostHints 补全主机名 / 静态 IP
+        if let raw = try? await client.call("luci-rpc", "getHostHints", [:], reloginOnDenied: false),
            let hints = raw as? [String: Any] {
             for (mac, value) in hints {
                 guard let info = value as? [String: Any] else { continue }
@@ -493,7 +642,9 @@ final class AppStore: ObservableObject {
             return true
         } catch {
             do {
-                _ = try await client.call("file", "exec", ["command": "/sbin/reboot", "params": []])
+                // `/sbin/reboot` 在 22.03 的 ACL 白名单里，即使没装路由助手也能执行
+                _ = try await client.call("file", "exec", ["command": "/sbin/reboot", "params": []],
+                                          reloginOnDenied: false)
                 return true
             } catch {
                 lastError = friendly(error)
@@ -502,19 +653,43 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func dropCaches() async {
-        guard let client else { return }
+    /// 释放页缓存 / dentries / inodes，返回给界面显示的提示文案。
+    @discardableResult
+    func dropCaches() async -> String {
+        guard let client else { return "尚未连接路由器" }
+
+        // 1. 优先路由助手（routerpocket.drop_caches）：不依赖 file.exec 白名单
+        do {
+            let raw = try await client.call(RouterHelper.object, "drop_caches", [:], reloginOnDenied: false)
+            if let dict = raw as? [String: Any], let reason = dict["error"] as? String, !reason.isEmpty {
+                return "释放缓存失败：\(reason)"
+            }
+            helperStatus = .installed
+            await refreshSystem()
+            return "已释放缓存并刷新内存数据"
+        } catch let error as UbusError where error.code == 3 || error.code == 4 {
+            // 助手未安装：继续尝试旧通道
+            helperStatus = .missing
+        } catch {
+            return "释放缓存失败：\(friendly(error))"
+        }
+
+        // 2. 旧通道 file.exec：仅部分固件（旧版 rpcd / 放宽过 ACL）允许
         do {
             _ = try await client.call("file", "exec",
                                       ["command": "/bin/sh",
-                                       "params": ["-c", "sync; echo 3 > /proc/sys/vm/drop_caches"]])
+                                       "params": ["-c", "sync; echo 3 > /proc/sys/vm/drop_caches"]],
+                                      reloginOnDenied: false)
             await refreshSystem()
+            return "已释放缓存并刷新内存数据"
+        } catch let error as UbusError where error.code == 6 {
+            return "当前固件禁止直接执行命令（rpcd 白名单）。请到「设置 → 路由助手」复制命令安装一次"
         } catch {
-            lastError = friendly(error)
+            return "释放缓存失败：\(friendly(error))"
         }
     }
 
-    // MARK: 文件读写（rpcd-mod-file）
+    // MARK: 文件读写（file 对象 + 路由助手 read 回退）
 
     func listDirectory(_ path: String) async throws -> [RouterFile] {
         guard let client else { throw UbusError(code: 6, message: "尚未登录") }
@@ -542,16 +717,46 @@ final class AppStore: ObservableObject {
 
     func readFile(_ path: String) async throws -> String {
         guard let client else { throw UbusError(code: 6, message: "尚未登录") }
-        let raw = try await client.call("file", "read", ["path": path])
+
+        // 1. 旧通道 file.read（旧固件或放宽过 ACL 时可用）
+        do {
+            let raw = try await client.call("file", "read", ["path": path], reloginOnDenied: false)
+            if let dict = raw as? [String: Any], let data = dict["data"] as? String {
+                return data
+            }
+        } catch let error as UbusError where error.code == 4 || error.code == 5 {
+            throw UbusError(code: error.code, message: "文件不存在或无法读取")
+        } catch {
+            // 错误 6：被路径 ACL 拒绝，交给路由助手再试
+        }
+
+        // 2. 路由助手 read
+        do {
+            return try await helperRead(path, using: client)
+        } catch let error as UbusError where error.code == 3 || error.code == 4 {
+            throw UbusError(code: 6, message: "当前固件限制通过 ubus 直接读取文件。请到「设置 → 路由助手」复制命令安装一次")
+        }
+    }
+
+    private func helperRead(_ path: String, using client: UbusClient) async throws -> String {
+        let raw = try await client.call(RouterHelper.object, "read", ["path": path], reloginOnDenied: false)
         guard let dict = raw as? [String: Any] else {
-            throw UbusError(code: 5, message: "文件内容格式异常")
+            throw UbusError(code: -3, message: "助手返回格式异常")
         }
         if let data = dict["data"] as? String { return data }
-        throw UbusError(code: 5, message: "无法读取该文件（可能是二进制文件或无权限）")
+        let reason = dict.string("error")
+        switch reason {
+        case "not a regular file":
+            throw UbusError(code: 5, message: "只能读取普通文本文件")
+        case "invalid path":
+            throw UbusError(code: 2, message: "路径无效")
+        default:
+            throw UbusError(code: 5, message: reason.isEmpty ? "无法读取该文件（可能是二进制文件）" : "无法读取该文件（\(reason)）")
+        }
     }
 
     private func readSmallFile(_ path: String, using client: UbusClient) async -> String? {
-        guard let raw = try? await client.call("file", "read", ["path": path]),
+        guard let raw = try? await client.call("file", "read", ["path": path], reloginOnDenied: false),
               let dict = raw as? [String: Any] else { return nil }
         return dict["data"] as? String
     }

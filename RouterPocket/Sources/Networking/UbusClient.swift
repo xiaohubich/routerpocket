@@ -34,6 +34,8 @@ actor UbusClient {
     private let session: URLSession
     private let tlsDelegate: TLSDelegate
     private var sid: String?
+    private var username: String?
+    private var password: String?
     private var nextID = 1
 
     init(baseURL: URL, allowSelfSigned: Bool = false) {
@@ -56,31 +58,64 @@ actor UbusClient {
     // MARK: 登录 / 登出
 
     func login(username: String, password: String) async throws {
-        let data = try await rpc(sid: "00000000000000000000000000000000",
-                                 object: "session",
-                                 method: "login",
-                                 params: ["username": username, "password": password])
-        guard let dict = data as? [String: Any],
-              let session = dict["ubus_rpc_session"] as? String,
-              !session.isEmpty else {
+        self.username = username
+        self.password = password
+        do {
+            try await performLogin()
+        } catch {
+            self.username = nil
+            self.password = nil
+            throw error
+        }
+    }
+
+    /// 用内存中保留的凭据重新建立会话（App 退到后台超过 5 分钟或 rpcd 重启后，
+    /// 旧会话会失效，表现为所有需要 ACL 的调用返回 ubus 错误 6）。
+    private func performLogin() async throws {
+        guard let username, let password else {
+            throw UbusError(code: 6, message: "尚未登录")
+        }
+        do {
+            let data = try await rpc(sid: "00000000000000000000000000000000",
+                                     object: "session",
+                                     method: "login",
+                                     params: ["username": username, "password": password])
+            guard let dict = data as? [String: Any],
+                  let session = dict["ubus_rpc_session"] as? String,
+                  !session.isEmpty else {
+                throw UbusError(code: 6, message: "登录失败：用户名或密码错误")
+            }
+            sid = session
+        } catch let error as UbusError where error.code == 6 {
             throw UbusError(code: 6, message: "登录失败：用户名或密码错误")
         }
-        sid = session
     }
 
     func logout() async {
         guard let sid else { return }
         _ = try? await rpc(sid: sid, object: "session", method: "destroy", params: ["ubus_rpc_session": sid])
         self.sid = nil
+        self.username = nil
+        self.password = nil
     }
 
     // MARK: 业务调用
 
-    func call(_ object: String, _ method: String, _ params: [String: Any] = [:]) async throws -> Any {
-        guard let sid else {
+    /// 调用 ubus 对象方法。
+    /// - Parameter reloginOnDenied: 遇到“权限不足或认证失败”（错误 6）时，是否先静默重登再重试一次。
+    ///   会话过期时会自动恢复；已知可能被固件 ACL 合法拒绝的调用（`file` 插件）应传 false，避免无谓重登。
+    func call(_ object: String, _ method: String, _ params: [String: Any] = [:],
+              reloginOnDenied: Bool = true) async throws -> Any {
+        guard let current = sid else {
             throw UbusError(code: 6, message: "尚未登录")
         }
-        return try await rpc(sid: sid, object: object, method: method, params: params)
+        do {
+            return try await rpc(sid: current, object: object, method: method, params: params)
+        } catch let error as UbusError where error.code == 6 && reloginOnDenied && password != nil {
+            try await performLogin()
+            guard let renewed = sid else { throw error }
+            return try await rpc(sid: renewed, object: object, method: method, params: params)
+        }
     }
 
     // MARK: 底层 JSON-RPC
