@@ -44,13 +44,17 @@ struct SpeedProvider: AppIntentTimelineProvider {
 
     func timeline(for configuration: SpeedWidgetConfig, in context: Context) async -> Timeline<SpeedEntry> {
         let entry: SpeedEntry
+        var nextRefresh: TimeInterval = 60
         if let raw = configuration.code?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
             if let config = WidgetRouterConfig.parse(code: raw) {
-                // 直连模式：小组件进程自己登录路由器读网卡计数（不依赖 App Group）
-                let result = await WidgetSpeedFetcher.fetch(config)
+                // 直连模式：小组件进程自己登录路由器读网卡计数（不依赖 App Group）。
+                // 用带硬超时的取数，保证一定能在时间预算内返回一个可显示的条目。
+                let result = await fetchWithDeadline(config)
                 entry = SpeedEntry(date: Date(), snapshot: result.snapshot, errorText: result.error)
+                nextRefresh = result.error == nil ? 60 : 15
             } else {
                 entry = SpeedEntry(date: Date(), snapshot: nil, errorText: "配置码无效，请到 App「设置 → 桌面小组件」重新复制")
+                nextRefresh = 300
             }
         } else if let shared = WidgetShared.load() {
             // App Group 可用的安装方式：直接读主 App 写入的实时快照
@@ -58,9 +62,26 @@ struct SpeedProvider: AppIntentTimelineProvider {
         } else {
             entry = SpeedEntry(date: Date(), snapshot: nil, errorText: nil)
         }
-        // App 在前台时会主动 reloadTimelines（约每 8 秒），这里的 60 秒是 App 不在前台时的兜底
-        let next = Date().addingTimeInterval(60)
+        // App 在前台时会主动 reloadTimelines（约每 8 秒），这里的间隔是 App 不在前台时的兜底
+        let next = Date().addingTimeInterval(nextRefresh)
         return Timeline(entries: [entry], policy: .after(next))
+    }
+
+    /// 给网络取数加一个硬上限（3.2 秒）。WidgetKit 对时间线生成有严格的时间预算，
+    /// 超时后扩展会被系统直接终止，桌面就一直停在灰色骨架屏；到点宁可先显示错误提示。
+    private func fetchWithDeadline(_ config: WidgetRouterConfig, seconds: Double = 3.2) async -> WidgetSpeedFetcher.Outcome {
+        await withTaskGroup(of: WidgetSpeedFetcher.Outcome?.self) { group in
+            group.addTask { await WidgetSpeedFetcher.fetch(config) }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            if let first { return first }
+            return WidgetSpeedFetcher.Outcome(snapshot: WidgetSpeedFetcher.cachedSnapshot(config),
+                                              error: "读取超时，稍后自动重试")
+        }
     }
 
     private func parseConfig(_ configuration: SpeedWidgetConfig) -> WidgetRouterConfig? {

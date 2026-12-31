@@ -37,6 +37,7 @@ actor UbusClient {
     private var username: String?
     private var password: String?
     private var nextID = 1
+    private var loginTimeout: TimeInterval = 8
 
     init(baseURL: URL, allowSelfSigned: Bool = false) {
         self.baseURL = baseURL
@@ -63,9 +64,11 @@ actor UbusClient {
 
     // MARK: 登录 / 登出
 
-    func login(username: String, password: String) async throws {
+    /// - Parameter timeout: 登录请求的超时秒数。小组件扩展时间预算有限，可传更短的值。
+    func login(username: String, password: String, timeout: TimeInterval = 8) async throws {
         self.username = username
         self.password = password
+        self.loginTimeout = max(0.5, timeout)
         do {
             try await performLogin()
         } catch {
@@ -85,7 +88,8 @@ actor UbusClient {
             let data = try await rpc(sid: "00000000000000000000000000000000",
                                      object: "session",
                                      method: "login",
-                                     params: ["username": username, "password": password])
+                                     params: ["username": username, "password": password],
+                                     timeout: loginTimeout)
             guard let dict = data as? [String: Any],
                   let session = dict["ubus_rpc_session"] as? String,
                   !session.isEmpty else {

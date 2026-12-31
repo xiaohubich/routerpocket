@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import WidgetKit
 
 struct SettingsView: View {
     @EnvironmentObject var store: AppStore
@@ -93,7 +94,7 @@ struct SettingsView: View {
 
                     section("关于") {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("RouterPocket 0.7.0")
+                            Text("RouterPocket 0.7.1")
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(.white)
                             Text("OpenWrt / iStoreOS 局域网控制台 · iOS 17+ · 通过 /ubus 与 rpcd 通信，不依赖云端")
@@ -181,12 +182,13 @@ struct SettingsView: View {
                     if let code = store.widgetConfigCode() {
                         UIPasteboard.general.string = code
                         widgetCodeCopied = true
+                        WidgetCenter.shared.reloadAllTimelines()
                     }
                 }
                 Spacer(minLength: 0)
             }
             if widgetCodeCopied {
-                Text("已复制「\(store.activeProfile?.name ?? "")」的配置码：长按桌面小组件 → 编辑小组件 → 粘贴到「配置码」并完成，等几秒即可刷新。")
+                Text("已复制「\(store.activeProfile?.name ?? "")」的配置码：长按桌面小组件 → 编辑小组件 → 粘贴到「配置码」并完成，等 2～5 秒即可刷新。若组件一直停在灰色骨架屏，请删掉旧组件后重新添加再粘贴。")
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.accent)
                     .fixedSize(horizontal: false, vertical: true)

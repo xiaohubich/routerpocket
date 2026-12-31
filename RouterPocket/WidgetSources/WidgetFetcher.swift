@@ -54,7 +54,20 @@ enum WidgetSpeedFetcher {
         var updatedAt: Date
     }
 
+    /// 一次取数的结果。失败时若已有旧缓存仍返回旧快照，并把错误放在 error 里。
+    /// 所有字段都是值类型，可安全跨任务组返回。
+    struct Outcome: Sendable {
+        var snapshot: WidgetShared.Snapshot?
+        var error: String?
+    }
+
     private static let cacheKey = "widget.speed.direct.cache"
+    /// 小组件扩展的时间预算很紧：时间线生成太慢会被系统直接终止，桌面就一直停在灰色骨架屏。
+    /// 所以扩展里的网络请求全部用 2 秒超时，宁可尽快显示错误提示，也不要长时间挂起。
+    private static let loginTimeout: TimeInterval = 2.0
+    private static let readTimeout: TimeInterval = 2.0
+    /// 需要瞬时速率（没有缓存或缓存超过 8 秒）时，隔 0.8 秒连采两次
+    private static let sampleGap: UInt64 = 800_000_000
 
     private static func loadCache() -> Cache? {
         guard let data = UserDefaults.standard.data(forKey: cacheKey) else { return nil }
@@ -79,27 +92,34 @@ enum WidgetSpeedFetcher {
                                      updatedAt: cache.updatedAt)
     }
 
-    /// 返回（快照, 错误提示）。失败时若已有缓存仍返回上次快照，并把错误放在 error 里。
-    static func fetch(_ config: WidgetRouterConfig) async -> (snapshot: WidgetShared.Snapshot?, error: String?) {
+    /// 取一次当前网速。只做一次登录 + 一到两次网卡计数读取，不在这里长时间等待。
+    static func fetch(_ config: WidgetRouterConfig) async -> Outcome {
         guard let base = config.baseURL else {
-            return (cachedSnapshot(config), "路由器地址无效，请重新复制配置码")
+            return Outcome(snapshot: cachedSnapshot(config), error: "路由器地址无效，请重新复制配置码")
         }
         let client = UbusClient(baseURL: base, allowSelfSigned: config.selfSigned)
         do {
-            try await client.login(username: config.user, password: config.pass)
+            try await client.login(username: config.user, password: config.pass, timeout: loginTimeout)
             defer { Task { await client.logout() } }
 
             let now0 = Date()
-            var first = try await readCounters(client)
             var prev = loadCache()
-            // 没有近期缓存（或距上次采样太久）时，隔 1.2 秒连采两次，第一次刷新就能显示真实速率
-            if prev == nil || now0.timeIntervalSince(prev?.at ?? .distantPast) > 300 {
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
+            // 缓存为空或已过期（超过 8 秒）：现场隔 0.8 秒连采两次，直接得到瞬时速率；
+            // 缓存较新（App 在前台每隔几秒触发了刷新）：本次读数与缓存差分即可，少等一次。
+            let needPair = prev == nil || now0.timeIntervalSince(prev!.at) > 8
+            var current = try await readCounters(client)
+            if needPair {
+                try Task.checkCancellation()
+                try await Task.sleep(nanoseconds: sampleGap)
+                try Task.checkCancellation()
                 let second = try await readCounters(client)
-                prev = Cache(rx: first.rx, tx: first.tx, at: now0,
-                             downRate: 0, upRate: 0, downHistory: [], upHistory: [],
-                             updatedAt: now0)
-                first = second
+                prev = Cache(rx: current.rx, tx: current.tx, at: now0,
+                             downRate: prev?.downRate ?? 0,
+                             upRate: prev?.upRate ?? 0,
+                             downHistory: prev?.downHistory ?? [],
+                             upHistory: prev?.upHistory ?? [],
+                             updatedAt: prev?.updatedAt ?? now0)
+                current = second
             }
             let now = Date()
             var down = 0.0
@@ -109,15 +129,15 @@ enum WidgetSpeedFetcher {
             if let prev {
                 let dt = now.timeIntervalSince(prev.at)
                 if dt > 0.2 && dt < 900 {
-                    down = Double(max(0, first.rx - prev.rx)) / dt
-                    up = Double(max(0, first.tx - prev.tx)) / dt
+                    down = Double(max(0, current.rx - prev.rx)) / dt
+                    up = Double(max(0, current.tx - prev.tx)) / dt
                 }
                 downHistory.append(down)
                 upHistory.append(up)
                 if downHistory.count > 24 { downHistory.removeFirst(downHistory.count - 24) }
                 if upHistory.count > 24 { upHistory.removeFirst(upHistory.count - 24) }
             }
-            let cache = Cache(rx: first.rx, tx: first.tx, at: now,
+            let cache = Cache(rx: current.rx, tx: current.tx, at: now,
                               downRate: down, upRate: up,
                               downHistory: downHistory, upHistory: upHistory,
                               updatedAt: now)
@@ -130,14 +150,14 @@ enum WidgetSpeedFetcher {
                                                  downHistory: downHistory,
                                                  upHistory: upHistory,
                                                  updatedAt: now)
-            return (snapshot, nil)
+            return Outcome(snapshot: snapshot, error: nil)
         } catch {
-            return (cachedSnapshot(config), friendly(error))
+            return Outcome(snapshot: cachedSnapshot(config), error: friendly(error))
         }
     }
 
     private static func readCounters(_ client: UbusClient) async throws -> (rx: Int64, tx: Int64) {
-        let raw = try await client.call("luci-rpc", "getNetworkDevices", [:], reloginOnDenied: true, timeout: 6)
+        let raw = try await client.call("luci-rpc", "getNetworkDevices", [:], reloginOnDenied: true, timeout: readTimeout)
         guard let map = raw as? [String: Any] else {
             throw UbusError(code: -5, message: "路由器未返回网卡计数")
         }
@@ -163,7 +183,11 @@ enum WidgetSpeedFetcher {
     }
 
     private static func friendly(_ error: Error) -> String {
-        if let e = error as? UbusError { return e.message }
+        if let e = error as? UbusError {
+            if e.code == 7 { return "连接路由器超时（检查 Wi-Fi / VPN 与地址）" }
+            return e.message
+        }
+        if error is CancellationError { return "读取被中断，稍后自动重试" }
         if let e = error as? URLError {
             switch e.code {
             case .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
